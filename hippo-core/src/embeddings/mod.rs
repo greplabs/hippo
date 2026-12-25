@@ -26,7 +26,11 @@ use tracing::{debug, info, warn};
 /// that fallback vectors live in the same space as Ollama vectors. A regression
 /// here silently breaks vector storage (dim mismatch on Qdrant upsert).
 pub const TEXT_EMBEDDING_DIM: usize = 768; // nomic-embed-text (default local model)
-pub const IMAGE_EMBEDDING_DIM: usize = 512; // CLIP compatible
+/// Dimension of the placeholder image vectors produced by
+/// [`Embedder::embed_image`] and of the `hippo_image` vector collection. This
+/// is an arbitrary fixed size, NOT the output of any real image model: Hippo
+/// has no visual embedding model and does not support image semantic search.
+pub const IMAGE_EMBEDDING_DIM: usize = 512;
 pub const CODE_EMBEDDING_DIM: usize = 768; // CodeBERT compatible / nomic
 /// OpenAI text-embedding-3-small / ada-002 dimension (only used when the OpenAI
 /// backend is the active provider).
@@ -323,17 +327,17 @@ impl Embedder {
         }
     }
 
-    /// Embed an image file
+    /// Produce a placeholder vector for an image file.
     ///
-    /// TODO(image-embeddings): This is a degenerate placeholder, NOT a real
-    /// image embedding. It writes raw downsampled RGB pixel values into the
-    /// vector; the 16x16 downsample only fills ~170 of the 512 dims (the
-    /// `i * 3 + 2 < len` guard stops early) and the dimension-info block at
-    /// `dim_idx = 256 * 3 = 768` is dead code (768 > IMAGE_EMBEDDING_DIM=512).
-    /// These vectors are not semantically comparable across images. Replace with
-    /// real CLIP ViT-B/32 (512-dim) embeddings via ONNX Runtime. Left as-is
-    /// (behavior unchanged) because a proper fix needs model/ONNX infra that is
-    /// unavailable in this environment. See report "Deferred" section.
+    /// This is NOT a real image embedding, and Hippo does NOT support image
+    /// semantic search. It writes raw downsampled RGB pixel values into the
+    /// vector: the 16x16 downsample fills only ~170 of the `IMAGE_EMBEDDING_DIM`
+    /// dims (the `i * 3 + 2 < len` guard stops early) and the dimension-info
+    /// block at `dim_idx = 256 * 3 = 768` never runs (768 >
+    /// `IMAGE_EMBEDDING_DIM` = 512). The resulting vectors are not semantically
+    /// comparable across images; they exist only so image rows have a vector of
+    /// the expected dimension. Real visual search would require an actual image
+    /// embedding model, which is not integrated here.
     async fn embed_image(&self, path: &Path) -> Result<Vec<f32>> {
         debug!("Generating image embedding for: {:?}", path);
 

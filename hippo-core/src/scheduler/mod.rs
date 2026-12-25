@@ -142,12 +142,8 @@ impl Scheduler {
 
                             if needs_sync {
                                 let source = source_config.source.clone();
-                                let path = match &source {
-                                    Source::Local { root_path } => {
-                                        root_path.to_string_lossy().to_string()
-                                    }
-                                    _ => continue,
-                                };
+                                let Source::Local { root_path } = &source;
+                                let path = root_path.to_string_lossy().to_string();
 
                                 info!("Scheduler: triggering re-index for {}", path);
 

@@ -3,7 +3,7 @@
 //! The memory that never forgets. 🦛
 //!
 //! Hippo is an intelligent file memory system that indexes, understands,
-//! and connects all your files across local storage and cloud providers.
+//! and connects the files in your local folders.
 
 #![allow(missing_docs)]
 //!
@@ -16,11 +16,11 @@
 //! │                                                             │
 //! │  ┌─────────┐  ┌─────────┐  ┌─────────┐  ┌─────────────────┐│
 //! │  │ Sources │  │ Indexer │  │Embedder │  │   Search        ││
-//! │  │         │──│         │──│  (CLIP) │──│   (Qdrant)      ││
-//! │  │ Local   │  │ Extract │  │  (BGE)  │  │                 ││
-//! │  │ GDrive  │  │ Parse   │  │  (Code) │  │ Semantic        ││
-//! │  │ iCloud  │  │ Analyze │  │         │  │ Tag-based       ││
-//! │  │ S3      │  │         │  │         │  │ Filters         ││
+//! │  │         │──│         │──│(Ollama) │──│   (Qdrant)      ││
+//! │  │ Local   │  │ Extract │  │ (nomic) │  │                 ││
+//! │  │         │  │ Parse   │  │         │  │ Semantic        ││
+//! │  │         │  │ Analyze │  │         │  │ Tag-based       ││
+//! │  │         │  │         │  │         │  │ Filters         ││
 //! │  └─────────┘  └─────────┘  └─────────┘  └─────────────────┘│
 //! │       │            │            │               │          │
 //! │       ▼            ▼            ▼               ▼          │
@@ -75,7 +75,6 @@ pub mod organization;
 pub mod qdrant;
 pub mod scheduler;
 pub mod search;
-pub mod sources;
 pub mod storage;
 pub mod thumbnails;
 pub mod watcher;
@@ -297,11 +296,10 @@ impl Hippo {
     pub async fn remove_source(&self, source: &Source, delete_memories: bool) -> Result<()> {
         if delete_memories {
             // Delete all memories from this source's path
-            if let Source::Local { root_path } = source {
-                self.storage
-                    .remove_memories_by_path_prefix(root_path.to_string_lossy().as_ref())
-                    .await?;
-            }
+            let Source::Local { root_path } = source;
+            self.storage
+                .remove_memories_by_path_prefix(root_path.to_string_lossy().as_ref())
+                .await?;
         }
         self.storage.remove_source(source).await?;
         Ok(())
@@ -432,13 +430,8 @@ impl Hippo {
     /// Start watching a source for file changes
     pub async fn watch_source(&self, source: &Source) -> Result<()> {
         if let Some(watcher) = &self.watcher {
-            if let Source::Local { root_path } = source {
-                watcher.write().await.watch(root_path, source.clone()).await
-            } else {
-                Err(HippoError::Other(
-                    "Only local sources can be watched".to_string(),
-                ))
-            }
+            let Source::Local { root_path } = source;
+            watcher.write().await.watch(root_path, source.clone()).await
         } else {
             Err(HippoError::Other("File watcher not available".to_string()))
         }
@@ -447,11 +440,8 @@ impl Hippo {
     /// Stop watching a source
     pub async fn unwatch_source(&self, source: &Source) -> Result<()> {
         if let Some(watcher) = &self.watcher {
-            if let Source::Local { root_path } = source {
-                watcher.write().await.unwatch(root_path).await
-            } else {
-                Ok(())
-            }
+            let Source::Local { root_path } = source;
+            watcher.write().await.unwatch(root_path).await
         } else {
             Ok(())
         }

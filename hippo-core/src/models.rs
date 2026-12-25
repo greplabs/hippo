@@ -153,43 +153,14 @@ pub enum DocumentFormat {
     Other(String),
 }
 
-/// Where a memory originates from
-/// Where a memory originates from
+/// Where a memory originates from.
+///
+/// Only local file-system sources are implemented. Cloud/remote connectors
+/// (Google Drive, iCloud, Dropbox, OneDrive, S3) were never built, so `Source`
+/// has a single variant.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub enum Source {
     Local { root_path: PathBuf },
-    GoogleDrive { account_id: String },
-    ICloud { account_id: String },
-    Dropbox { account_id: String },
-    OneDrive { account_id: String },
-    S3 { bucket: String, region: String },
-    Custom { name: String }, // Simplified - config stored elsewhere
-}
-
-impl Source {
-    pub fn display_name(&self) -> &str {
-        match self {
-            Source::Local { .. } => "Local",
-            Source::GoogleDrive { .. } => "Google Drive",
-            Source::ICloud { .. } => "iCloud",
-            Source::Dropbox { .. } => "Dropbox",
-            Source::OneDrive { .. } => "OneDrive",
-            Source::S3 { .. } => "Amazon S3",
-            Source::Custom { name } => name,
-        }
-    }
-
-    pub fn icon_name(&self) -> &str {
-        match self {
-            Source::Local { .. } => "device",
-            Source::GoogleDrive { .. } => "google-drive",
-            Source::ICloud { .. } => "apple",
-            Source::Dropbox { .. } => "dropbox",
-            Source::OneDrive { .. } => "onedrive",
-            Source::S3 { .. } => "aws",
-            Source::Custom { .. } => "cloud",
-        }
-    }
 }
 
 /// Rich metadata extracted from files

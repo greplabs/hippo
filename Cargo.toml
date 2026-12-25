@@ -52,14 +52,6 @@ tree-sitter-javascript = "0.23"
 # Database for metadata
 rusqlite = { version = "0.32", features = ["bundled"] }
 
-# Cloud providers
-google-drive3 = "6.0"
-aws-sdk-s3 = "1.60"
-
-# Crypto & auth
-keyring = "3"              # System keychain
-oauth2 = "4.4"
-
 # Utils
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1.10", features = ["v4", "serde"] }

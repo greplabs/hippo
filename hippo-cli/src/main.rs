@@ -903,10 +903,8 @@ async fn main() -> Result<()> {
                 let rows: Vec<SourceRow> = sources
                     .iter()
                     .map(|s| {
-                        let path = match &s.source {
-                            Source::Local { root_path } => root_path.to_string_lossy().to_string(),
-                            _ => "Unknown".to_string(),
-                        };
+                        let Source::Local { root_path } = &s.source;
+                        let path = root_path.to_string_lossy().to_string();
                         SourceRow {
                             path,
                             files: "-".to_string(),
@@ -1155,20 +1153,19 @@ async fn main() -> Result<()> {
             }
 
             for source in &sources {
-                if let Source::Local { root_path } = &source.source {
-                    let pb = ProgressBar::new_spinner();
-                    pb.set_style(
-                        ProgressStyle::default_spinner()
-                            .template("{spinner:.green} {msg}")
-                            .unwrap(),
-                    );
-                    pb.set_message(format!("Reindexing {}...", root_path.display()));
-                    pb.enable_steady_tick(std::time::Duration::from_millis(100));
+                let Source::Local { root_path } = &source.source;
+                let pb = ProgressBar::new_spinner();
+                pb.set_style(
+                    ProgressStyle::default_spinner()
+                        .template("{spinner:.green} {msg}")
+                        .unwrap(),
+                );
+                pb.set_message(format!("Reindexing {}...", root_path.display()));
+                pb.enable_steady_tick(std::time::Duration::from_millis(100));
 
-                    hippo.sync_source(&source.source).await?;
+                hippo.sync_source(&source.source).await?;
 
-                    pb.finish_with_message(format!("Done: {}", root_path.display()));
-                }
+                pb.finish_with_message(format!("Done: {}", root_path.display()));
             }
 
             print_success("All sources refreshed!");
@@ -1235,12 +1232,9 @@ async fn main() -> Result<()> {
             let watch_paths: Vec<PathBuf> = if paths.is_empty() {
                 sources
                     .iter()
-                    .filter_map(|s| {
-                        if let Source::Local { root_path } = &s.source {
-                            Some(root_path.clone())
-                        } else {
-                            None
-                        }
+                    .map(|s| {
+                        let Source::Local { root_path } = &s.source;
+                        root_path.clone()
                     })
                     .collect()
             } else {
