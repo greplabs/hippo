@@ -23,7 +23,7 @@ hippo/
 │       ├── indexer/              # File discovery & metadata extraction
 │       │   ├── mod.rs            # Orchestration, progress, batch processing
 │       │   ├── extractors.rs     # EXIF, document metadata, file stats
-│       │   └── code_parser.rs    # AST parsing (Rust/Python/JS/Go)
+│       │   └── code_parser.rs    # tree-sitter AST parsing (Rust/Python/JS/TS)
 │       ├── storage/mod.rs        # SQLite + Qdrant hybrid storage
 │       ├── search/               # Hybrid search (text + semantic + fuzzy)
 │       │   ├── mod.rs

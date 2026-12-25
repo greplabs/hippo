@@ -358,9 +358,10 @@ fn extract_document_metadata(
 ///
 /// For the supported languages (Rust, Python, JavaScript/JSX, TypeScript/TSX)
 /// this fills imports, exports, dependencies, the function/method-definition
-/// view (`functions`), and the full symbol inventory (`symbols`). Other code
-/// files keep language + line count only. A parse failure degrades gracefully
-/// (the parser returns `None`) and never aborts indexing.
+/// view (`functions`), and the full symbol inventory (`symbols`). Languages we
+/// do NOT AST-parse (Go, Java, C/C++, …) fall back to a crude line-based import
+/// scan so they are not completely metadata-blank. A parse failure degrades
+/// gracefully (the parser returns `None`) and never aborts indexing.
 fn extract_code_metadata(path: &Path, language: &str, metadata: &mut MemoryMetadata) -> Result<()> {
     let content = std::fs::read_to_string(path)?;
 
@@ -378,7 +379,8 @@ fn extract_code_metadata(path: &Path, language: &str, metadata: &mut MemoryMetad
         code_info.imports = parsed.imports;
         code_info.dependencies = parsed.dependencies;
         // Back-compatible `functions` view: function/method definitions only,
-        // now with real line spans and the AST-derived kind.
+        // now with real line spans, the AST-derived kind, and a per-symbol
+        // export flag (no fragile name-membership lookup against `exports`).
         code_info.functions = parsed
             .symbols
             .iter()
@@ -387,19 +389,67 @@ fn extract_code_metadata(path: &Path, language: &str, metadata: &mut MemoryMetad
                 name: s.name.clone(),
                 line_start: s.line_start,
                 line_end: s.line_end,
-                is_public: parsed.exports.contains(&s.name),
+                is_public: s.is_exported,
                 doc_comment: None,
                 kind: s.kind.clone(),
             })
             .collect();
         code_info.exports = parsed.exports;
         code_info.symbols = parsed.symbols;
+    } else {
+        // Unsupported code language: no tree-sitter grammar wired. Keep a crude
+        // import list so these files still carry some structure.
+        code_info.imports = fallback_imports(&content);
     }
 
     metadata.code_info = Some(code_info);
     metadata.text_preview = Some(content.chars().take(MAX_TEXT_PREVIEW_CHARS).collect());
 
     Ok(())
+}
+
+/// Crude, best-effort import extraction for code languages we do not AST-parse
+/// (Go, Java, C/C++, …). This is deliberately NOT a parser — it only recognizes
+/// a few common import-line shapes so such files are not completely blank:
+/// `import ...` (Go/Java single + Go `import ( ... )` blocks), `#include ...`
+/// (C/C++), and `using ...` (C#/C++).
+fn fallback_imports(content: &str) -> Vec<String> {
+    let mut imports = Vec::new();
+    let mut in_go_block = false;
+
+    for line in content.lines().take(500) {
+        let trimmed = line.trim();
+
+        if in_go_block {
+            if trimmed == ")" {
+                in_go_block = false;
+            } else if !trimmed.is_empty() && !trimmed.starts_with("//") {
+                imports.push(trimmed.trim_matches('"').to_string());
+            }
+            continue;
+        }
+
+        if trimmed == "import (" {
+            in_go_block = true;
+        } else if let Some(rest) = trimmed.strip_prefix("import ") {
+            imports.push(
+                rest.trim_end_matches(';')
+                    .trim()
+                    .trim_matches('"')
+                    .to_string(),
+            );
+        } else if let Some(rest) = trimmed.strip_prefix("#include ") {
+            imports.push(rest.trim().to_string());
+        } else if let Some(rest) = trimmed.strip_prefix("using ") {
+            imports.push(rest.trim_end_matches(';').trim().to_string());
+        }
+
+        if imports.len() >= 200 {
+            break;
+        }
+    }
+
+    imports
 }
 
 /// Extract metadata from audio files using symphonia
@@ -577,11 +627,22 @@ mod tests {
         let code = meta.code_info.expect("code_info present");
         assert_eq!(code.language, "rust");
         // Definitions surface in the back-compat `functions` view with real,
-        // non-zero line spans and the AST-derived kind.
-        assert!(code
+        // non-zero line spans and the AST-derived kind. `is_public` comes from
+        // the per-symbol export flag: `pub fn demo` is public, `fn helper` is not.
+        let demo = code
             .functions
             .iter()
-            .any(|fun| fun.name == "demo" && fun.kind == "function" && fun.line_start > 0));
+            .find(|fun| fun.name == "demo")
+            .expect("demo in functions view");
+        assert_eq!(demo.kind, "function");
+        assert!(demo.line_start > 0);
+        assert!(demo.is_public, "pub fn demo should be public");
+        let helper = code
+            .functions
+            .iter()
+            .find(|fun| fun.name == "helper")
+            .expect("helper in functions view");
+        assert!(!helper.is_public, "private fn helper should not be public");
         // ...and in the full `symbols` inventory, alongside the call site.
         assert!(code
             .symbols
@@ -591,5 +652,31 @@ mod tests {
             .symbols
             .iter()
             .any(|s| s.name == "helper" && !s.is_definition));
+    }
+
+    #[test]
+    fn extract_code_metadata_falls_back_for_unsupported_languages() {
+        // Go is not AST-parsed; the crude import fallback should still populate
+        // imports (single + block form) rather than leaving the file blank.
+        let mut f = tempfile::Builder::new()
+            .suffix(".go")
+            .tempfile()
+            .expect("temp file");
+        write!(
+            f,
+            "package main\n\nimport (\n    \"fmt\"\n    \"os\"\n)\n\nfunc main() {{}}\n"
+        )
+        .unwrap();
+        f.flush().unwrap();
+
+        let mut meta = MemoryMetadata::default();
+        extract_code_metadata(f.path(), "go", &mut meta).expect("extract");
+
+        let code = meta.code_info.expect("code_info present");
+        assert_eq!(code.language, "go");
+        assert!(code.imports.contains(&"fmt".to_string()));
+        assert!(code.imports.contains(&"os".to_string()));
+        // No tree-sitter grammar → no symbols for Go (honest; not claimed).
+        assert!(code.symbols.is_empty());
     }
 }

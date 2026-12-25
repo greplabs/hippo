@@ -298,6 +298,13 @@ pub struct CodeSymbol {
     pub line_start: u32,
     pub line_end: u32,
     pub is_definition: bool,
+    /// Whether this definition is exported / public in its language (`pub` in
+    /// Rust, a top-level non-underscore name in Python, an `export` in JS/TS).
+    /// Always false for call sites. Carried per-symbol so the `functions` view
+    /// never has to guess visibility by matching names across the exports list.
+    /// Defaulted for memories serialized before this field existed.
+    #[serde(default)]
+    pub is_exported: bool,
 }
 
 /// A symbol row as stored in and returned from the indexed `symbols` table.

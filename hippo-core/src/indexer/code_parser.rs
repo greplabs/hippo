@@ -151,7 +151,7 @@ impl<'a> Collector<'a> {
         }
     }
 
-    fn add_def(&mut self, name: String, kind: &str, node: Node) {
+    fn add_def(&mut self, name: String, kind: &str, node: Node, is_exported: bool) {
         if name.is_empty() {
             return;
         }
@@ -161,6 +161,7 @@ impl<'a> Collector<'a> {
             line_start: line_start(node),
             line_end: line_end(node),
             is_definition: true,
+            is_exported,
         });
     }
 
@@ -174,6 +175,7 @@ impl<'a> Collector<'a> {
             line_start: line_start(node),
             line_end: line_end(node),
             is_definition: false,
+            is_exported: false,
         });
     }
 
@@ -200,10 +202,11 @@ impl<'a> Collector<'a> {
                 if let Some(name) = node.child_by_field_name("name") {
                     let nm = text(name, self.src).to_string();
                     let kind = if in_impl { "method" } else { "function" };
-                    if rust_is_pub(node) {
+                    let exported = rust_is_pub(node);
+                    if exported {
                         self.push_export(&nm);
                     }
-                    self.add_def(nm, kind, node);
+                    self.add_def(nm, kind, node, exported);
                 }
                 // A function body opens a fresh scope: nested fns are functions.
                 for child in children(node) {
@@ -220,10 +223,11 @@ impl<'a> Collector<'a> {
                 };
                 if let Some(name) = node.child_by_field_name("name") {
                     let nm = text(name, self.src).to_string();
-                    if rust_is_pub(node) {
+                    let exported = rust_is_pub(node);
+                    if exported {
                         self.push_export(&nm);
                     }
-                    self.add_def(nm, kind, node);
+                    self.add_def(nm, kind, node, exported);
                 }
                 // Methods declared in a trait body are methods.
                 let inner_impl = node.kind() == "trait_item";
@@ -234,7 +238,7 @@ impl<'a> Collector<'a> {
             }
             "impl_item" => {
                 if let Some(ty) = node.child_by_field_name("type") {
-                    self.add_def(text(ty, self.src).to_string(), "impl", node);
+                    self.add_def(text(ty, self.src).to_string(), "impl", node, false);
                 }
                 for child in children(node) {
                     self.walk_rust(child, true, depth + 1);
@@ -296,10 +300,11 @@ impl<'a> Collector<'a> {
                 if let Some(name) = node.child_by_field_name("name") {
                     let nm = text(name, self.src).to_string();
                     let kind = if in_class { "method" } else { "function" };
-                    if !in_class && py_top_level(node) && !nm.starts_with('_') {
+                    let exported = !in_class && py_top_level(node) && !nm.starts_with('_');
+                    if exported {
                         self.push_export(&nm);
                     }
-                    self.add_def(nm, kind, node);
+                    self.add_def(nm, kind, node, exported);
                 }
                 for child in children(node) {
                     self.walk_python(child, false, depth + 1);
@@ -309,10 +314,11 @@ impl<'a> Collector<'a> {
             "class_definition" => {
                 if let Some(name) = node.child_by_field_name("name") {
                     let nm = text(name, self.src).to_string();
-                    if py_top_level(node) && !nm.starts_with('_') {
+                    let exported = py_top_level(node) && !nm.starts_with('_');
+                    if exported {
                         self.push_export(&nm);
                     }
-                    self.add_def(nm, "class", node);
+                    self.add_def(nm, "class", node, exported);
                 }
                 for child in children(node) {
                     self.walk_python(child, true, depth + 1);
@@ -352,12 +358,14 @@ impl<'a> Collector<'a> {
             }
             "import_from_statement" => {
                 if let Some(module) = node.child_by_field_name("module_name") {
-                    let root = text(module, self.src)
-                        .trim_start_matches('.')
-                        .split('.')
-                        .next()
-                        .unwrap_or("");
-                    self.push_dep(root);
+                    let module_text = text(module, self.src);
+                    // Relative imports (`from . import x`, `from .foo import y`,
+                    // `from ..pkg.sub import z`) are local, NOT external deps —
+                    // the module text is a `relative_import` starting with '.'.
+                    if !module_text.starts_with('.') {
+                        let root = module_text.split('.').next().unwrap_or("");
+                        self.push_dep(root);
+                    }
                 }
             }
             _ => {}
@@ -404,7 +412,7 @@ impl<'a> Collector<'a> {
                             if exported {
                                 self.push_export(&nm);
                             }
-                            self.add_def(nm, "function", node);
+                            self.add_def(nm, "function", node, exported);
                         }
                     }
                 }
@@ -440,7 +448,7 @@ impl<'a> Collector<'a> {
             if exported {
                 self.push_export(&nm);
             }
-            self.add_def(nm, kind, node);
+            self.add_def(nm, kind, node, exported);
         }
     }
 
@@ -449,13 +457,33 @@ impl<'a> Collector<'a> {
             if child.kind() == "export_clause" {
                 for spec in children(child) {
                     if spec.kind() == "export_specifier" {
-                        if let Some(name) = spec.child_by_field_name("name") {
-                            let nm = text(name, self.src).to_string();
+                        // The externally visible name is the alias when present
+                        // (`export { foo as bar }` exports `bar`, not `foo`).
+                        let name = spec
+                            .child_by_field_name("alias")
+                            .or_else(|| spec.child_by_field_name("name"))
+                            .map(|n| text(n, self.src).to_string());
+                        if let Some(nm) = name {
                             self.push_export(&nm);
                         }
                     }
                 }
             }
+        }
+
+        // `export default <expr>`: the default value sits in the `value` field.
+        // Record the identifier name (or a named function/class expression); a
+        // truly anonymous default is recorded as "default".
+        if let Some(value) = node.child_by_field_name("value") {
+            let name = if value.kind() == "identifier" {
+                text(value, self.src).to_string()
+            } else {
+                value
+                    .child_by_field_name("name")
+                    .map(|n| text(n, self.src).to_string())
+                    .unwrap_or_else(|| "default".to_string())
+            };
+            self.push_export(&name);
         }
     }
 
@@ -557,7 +585,16 @@ fn js_call_name(func: Node, src: &[u8]) -> Option<String> {
 
 /// Whether a Python definition node sits directly at module scope.
 fn py_top_level(node: Node) -> bool {
-    node.parent().map(|p| p.kind()) == Some("module")
+    match node.parent() {
+        // Plain top-level def/class.
+        Some(p) if p.kind() == "module" => true,
+        // Decorated top-level def/class (`@app.route(...)\ndef handler(): ...`):
+        // tree-sitter wraps it in `decorated_definition`, so check its parent.
+        Some(p) if p.kind() == "decorated_definition" => {
+            p.parent().map(|pp| pp.kind()) == Some("module")
+        }
+        _ => false,
+    }
 }
 
 #[cfg(test)]

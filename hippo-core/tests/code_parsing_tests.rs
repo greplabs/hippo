@@ -132,6 +132,10 @@ fn parses_rust_symbols() {
     assert!(has_call(&parsed, "render"), "w.render() call");
     assert!(has_call(&parsed, "println"), "println! macro");
 
+    // Per-symbol export flag: `pub fn build` is exported, private `render` is not.
+    assert!(def(&parsed, "build", "function").is_exported);
+    assert!(!def(&parsed, "render", "method").is_exported);
+
     // Imports / exports / dependencies.
     assert!(parsed.exports.contains(&"Widget".to_string()));
     assert!(parsed.exports.contains(&"build".to_string()));
@@ -294,6 +298,77 @@ fn unsupported_language_returns_none() {
     assert!(parsed.is_some());
 }
 
+// --------------------------------------------------- review regression tests
+
+#[test]
+fn relative_imports_are_not_dependencies() {
+    // Python: relative `from .x import y` / `from ..p.s import z` are local.
+    let py = "from .models import User\n\
+              from ..pkg.sub import thing\n\
+              from collections import OrderedDict\n\
+              import os\n";
+    let parsed = parse("rel.py", py);
+    assert!(
+        !parsed.dependencies.contains(&"models".to_string()),
+        "relative `from .models` must not be an external dependency"
+    );
+    assert!(!parsed.dependencies.contains(&"pkg".to_string()));
+    // Absolute imports are still reported.
+    assert!(parsed.dependencies.contains(&"collections".to_string()));
+    assert!(parsed.dependencies.contains(&"os".to_string()));
+
+    // Rust: crate-local roots are never external dependencies.
+    let rs = "use crate::foo::Bar;\nuse super::baz;\nuse self::inner::X;\nuse serde::Serialize;\n";
+    let parsed = parse("rel.rs", rs);
+    for local in ["crate", "super", "self"] {
+        assert!(
+            !parsed.dependencies.contains(&local.to_string()),
+            "`{local}` must not be a dependency"
+        );
+    }
+    assert!(parsed.dependencies.contains(&"serde".to_string()));
+}
+
+#[test]
+fn javascript_export_aliases_and_default() {
+    // `export { build as makeWidget, helper }` → the EXTERNAL names are the
+    // alias `makeWidget` and the plain `helper`; the local `build` is not an
+    // export name.
+    let aliased = "function build(n) { return n; }\n\
+                   function helper() {}\n\
+                   export { build as makeWidget, helper };\n";
+    let parsed = parse("aliased.js", aliased);
+    assert!(parsed.exports.contains(&"makeWidget".to_string()));
+    assert!(parsed.exports.contains(&"helper".to_string()));
+    assert!(
+        !parsed.exports.contains(&"build".to_string()),
+        "the local name behind an alias is not the export name"
+    );
+
+    // `export default <identifier>` records the identifier name.
+    let default_export = "function thing() {}\nexport default thing;\n";
+    let parsed = parse("default.js", default_export);
+    assert!(parsed.exports.contains(&"thing".to_string()));
+}
+
+#[test]
+fn python_decorated_top_level_def_is_exported() {
+    // Decorated top-level defs are wrapped in `decorated_definition`; they must
+    // still be recognized as top-level exports.
+    let py = "import flask\n\napp = flask.Flask(__name__)\n\n\
+              @app.route(\"/\")\n\
+              def handler():\n    return \"ok\"\n";
+    let parsed = parse("routes.py", py);
+    assert!(
+        parsed.exports.contains(&"handler".to_string()),
+        "decorated top-level `handler` should be exported"
+    );
+    // And it is still a definition symbol with a real span.
+    let handler = def(&parsed, "handler", "function");
+    assert!(handler.is_exported);
+    assert!(handler.line_start > 0);
+}
+
 // ---------------------------------------------------------- symbol store
 
 #[tokio::test]
@@ -309,6 +384,7 @@ async fn symbol_store_round_trips() {
             line_start: 10,
             line_end: 20,
             is_definition: true,
+            is_exported: true,
         },
         CodeSymbol {
             name: "Beta".into(),
@@ -316,6 +392,7 @@ async fn symbol_store_round_trips() {
             line_start: 1,
             line_end: 3,
             is_definition: true,
+            is_exported: false,
         },
         CodeSymbol {
             name: "alpha".into(),
@@ -323,6 +400,7 @@ async fn symbol_store_round_trips() {
             line_start: 25,
             line_end: 25,
             is_definition: false,
+            is_exported: false,
         },
     ];
 
