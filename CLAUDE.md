@@ -2,11 +2,11 @@
 
 ## Overview
 
-Hippo ("The Memory That Never Forgets") is a local-first, cross-platform file organizer built with Rust + Tauri 2. It indexes files from local folders, extracts metadata, and provides fast search with semantic vector capabilities, AI-powered analysis, and real-time file watching.
+Hippo is a local-first, cross-platform file indexer and search engine built in Rust. It indexes files from local folders, extracts metadata, and provides fast keyword search (SQLite FTS5 + BM25), fuzzy search, tagging/favorites/collections, duplicate detection, and real-time file watching — all offline with no external services. Optional local AI (via a separately installed Ollama) adds semantic/hybrid search, RAG chat, and content analysis; when Ollama is absent these silently fall back to a deterministic hash embedding (degraded, not failing).
 
-**Architecture**: Rust core library + Tauri 2 desktop app with standalone HTML/JS UI (no build step)
+**Architecture**: Rust core library (`hippo-core`) with four frontends — CLI + interactive TUI (`hippo-cli`), Tauri 2 desktop app with standalone HTML/JS UI, no build step (`hippo-tauri`), an experimental REST server (`hippo-web`), and WASM bindings (`hippo-wasm`).
 
-**Current Version**: v1.2.0 | **Latest Session**: 15 | **Latest PR**: #84
+**Workspace version**: 1.2.0 | **Latest session**: 16 (landed on `main`) | **Latest merged PR**: #99
 
 ---
 
@@ -45,13 +45,18 @@ hippo/
 │       └── tui/                  # Interactive terminal UI (ratatui + crossterm)
 │           ├── mod.rs
 │           └── widgets.rs
-└── hippo-tauri/                  # Desktop application
-    ├── Cargo.toml
-    ├── tauri.conf.json
-    ├── capabilities/default.json # Permissions
-    ├── src/main.rs               # Tauri IPC commands
-    └── ui/dist/index.html        # Complete standalone UI (no build step)
+├── hippo-tauri/                  # Desktop application
+│   ├── Cargo.toml
+│   ├── tauri.conf.json
+│   ├── capabilities/default.json # Permissions
+│   ├── src/main.rs               # Tauri IPC commands
+│   └── ui/dist/index.html        # Complete standalone UI (no build step)
+├── hippo-web/                    # Experimental REST API server (axum); build_router() + hermetic tests
+└── hippo-wasm/                   # Experimental WebAssembly bindings
 ```
+
+> Note: `hippo-core/src/ai/mod.rs` holds the unified `AiClient` (Ollama + Claude/Anthropic
+> providers). `AiConfig` defaults to Ollama; the CLI `brain` command hardcodes the Claude API.
 
 ---
 
@@ -75,17 +80,26 @@ hippo/
 
 ### Search (`hippo-core/src/search/`)
 - **Text**: FTS5 with BM25 ranking (title=10, filename=8, tags=7, content=5)
-- **Semantic**: Vector similarity via Qdrant/SQLite
-- **Hybrid**: Weighted combination (semantic 0.7 + keyword 0.3)
+- **Semantic**: Vector similarity via Qdrant/SQLite — requires Ollama (or OpenAI) for
+  meaningful query/document vectors; falls back silently to hash embeddings otherwise
+- **Hybrid**: Fuses keyword + semantic results via reciprocal-rank fusion (RRF, restored in #89)
+- **Chunking**: Document chunking + chunk-level retrieval with parent roll-up (#92)
+- **Reranker**: Result reranker, heuristic by default, ONNX-ready (#95)
 - **Fuzzy**: Levenshtein distance with optimized single-row algorithm
 - **Natural Language**: Parses queries like "photos from last week"
 - **Operators**: AND, OR, NOT, "quoted phrases", prefix queries, column-specific
 - Paginated search with cursor-based pagination and total count
 
 ### Embeddings (`hippo-core/src/embeddings/mod.rs`)
-- **Ollama**: `nomic-embed-text` (768-dim, recommended)
-- **OpenAI**: `text-embedding-ada-002` (1536-dim)
-- **Hash Fallback**: Deterministic for offline use
+- **Ollama** (text): `nomic-embed-text` (768-dim, recommended)
+- **OpenAI** (text): `text-embedding-3-small` (1536-dim); ada-002 is deprecated in code
+- **Hash Fallback**: deterministic DJB2-style vectors — used *silently* when no
+  provider is reachable (document and query paths both degrade, they do not error)
+- **Image**: PLACEHOLDER only — a 16×16 RGB downsample packed into a 512-dim vector,
+  flagged `TODO(image-embeddings)`. NOT real CLIP; do not treat image-similarity as
+  semantic until replaced with a real model.
+- Provider is chosen once at construction: Ollama if reachable, else OpenAI if a key
+  is set, else the hash fallback
 - LRU cache: 5000 entries, 1-hour TTL
 
 ### Ollama (`hippo-core/src/ollama/mod.rs`)
@@ -113,6 +127,7 @@ hippo/
 ### Qdrant (`hippo-core/src/qdrant/`)
 - Managed process: auto-download, start, stop
 - Collections: `hippo_text` (768-dim), `hippo_image` (512-dim), `hippo_code` (768-dim)
+- `hippo_image` currently stores placeholder (downsample) vectors — see Embeddings
 - Silent SQLite fallback on dimension mismatch
 
 ---
@@ -256,11 +271,14 @@ async fn your_command(param: String, state: State<'_, AppState>) -> Result<T, St
 - Find similar files with similarity percentages
 - Keyboard shortcuts (?, /, G, L, Cmd+K, Cmd+D, Cmd+R, Cmd+Shift+H)
 
-### AI (via Ollama)
-- Local embeddings (nomic-embed-text)
+### AI (optional — requires a separately installed Ollama + pulled model)
+- Local text embeddings (nomic-embed-text); semantic search is only meaningful when
+  Ollama is actually running (see Embeddings — otherwise it degrades silently)
 - Text generation, streaming chat, RAG
 - Document/code analysis, image captioning (llava)
-- Ultra-fast auto-tagging (qwen2:0.5b)
+- Ultra-fast auto-tagging via Ollama (qwen2:0.5b) in the library/desktop path
+- NOTE: the CLI `brain` command instead calls the Claude API (cloud, needs a key);
+  image "semantic" embeddings are a placeholder, not CLIP
 
 ### Desktop
 - System tray with show/hide
@@ -277,26 +295,41 @@ async fn your_command(param: String, state: State<'_, AppState>) -> Result<T, St
 | `weight` | stats, info | Show statistics |
 | `herd` | sources, folders | List sources |
 | `mark` | tag | Add tags |
-| `twins` | duplicates, dupes | Find duplicates |
-| `brain` | ai, organize | AI auto-organize |
+| `twins` | duplicates, dupes | Find duplicates (SHA-256) |
+| `think` | semantic, ai-search | Semantic search (needs Ollama) |
+| `kin` | similar, related | Find similar files |
+| `chat` | ask, rag | RAG chat over the index (needs Ollama) |
+| `brain` | ai, organize, auto | Auto-tag via **Claude API** (needs `ANTHROPIC_API_KEY`) |
 | `splash` | refresh, reindex | Reindex all |
 | `stomp` | remove, rm | Remove source |
 | `yawn` | open, reveal | Open in Finder |
 | `wade` | watch | Watch changes |
 | `den` | config, home | Show config |
 | `forget` | reset, clear | Clear all |
-| `tui` / `ui` | - | Interactive TUI |
+| `tui` | ui, interactive | Interactive TUI |
 
 ---
 
 ## Current State
 
-### Latest: Session 16 (Hardening, CI & Testing)
+### Latest: Session 16 (Hardening, Search Depth, CI & Testing) — landed on `main`
 
-**Branch**: `feature/session16-visualization-testing`
+Session 16 shipped a reliability/performance/CI hardening pass plus real search
+depth. The **visualization** work it was originally scoped around (knowledge-graph
+viz, location map) did **not** ship — only the backend graph API exists. All of the
+following are merged to `main` (through PR #99):
 
-Session 16 pairs the planned visualization work with a reliability/performance/CI
-hardening pass (from an expert review). Landing via this session's PRs:
+- **Search depth** — document chunking + chunk-level retrieval with parent roll-up
+  (#92); result reranker, heuristic default and ONNX-ready (#95); semantic search
+  restored with a dim contract, L2-norm, RRF fusion, and nomic prefixes (#89).
+- **Storage/perf** — single-transaction batch upsert (#90); deadlock, tag-count
+  inflation, mutex-poison, and embedding-durability fixes (#87).
+- **Indexer/watcher** — `spawn_blocking`, real debounce, scheduler test seam, and an
+  O(n²) fix (#86).
+- **Security/deps/CI** — deps updated to clear cargo-deny/audit advisories (#93, #99);
+  Docker base bumped to `rust:1` MSRV + review-model update (#94).
+
+Detail of the hardening PRs (#86–#91) that opened the session:
 
 - **Tauri** (`hippo-tauri/src/main.rs`): `semantic_search` now routes through core
   `hippo.semantic_search()` (Qdrant ANN over stored embeddings) instead of
@@ -343,18 +376,22 @@ hardening pass (from an expert review). Landing via this session's PRs:
 |---------|----------|--------|
 | 14 | Saved Searches, Search History, Recent Views, Batch Rename, Paginated Search | Done |
 | 15 | Drag & Drop, Global Hotkey, Scheduled Auto-indexing | Done |
-| 16 | Knowledge Graph Visualization, Location Map; plus Hardening, CI & Testing | In progress |
+| 16 | Hardening, search depth (chunking + reranker), CI & Testing | Done |
+| 16 | Knowledge Graph Visualization, Location Map | NOT shipped (backend graph API only) |
 | 17 | Smart Collections, Natural Language Queries | Planned |
 
 ### Merged PRs
-#38-#84 (all merged through main)
+#38–#99 (all merged through main)
 
 ---
 
 ## Not Yet Implemented
-- Cloud sources (Google Drive, iCloud, Dropbox, S3)
-- Knowledge graph visualization (D3.js)
-- Location map for geotagged files
+- Real image/CLIP embeddings — current image vectors are a 16×16 downsample placeholder
+- Cloud sources (Google Drive, iCloud, Dropbox, OneDrive, S3) — enum variants only;
+  `sources/mod.rs` is a comment-only stub, only `Source::Local` is wired to indexing
+- Knowledge graph visualization (D3.js) — backend `get_mind_map` API exists, no UI
+- Location map for geotagged files (EXIF GPS is extracted, but not mapped)
 - Smart collections (AI-grouped)
 - Natural language file operations
 - Face clustering
+- Prebuilt/signed binaries — build-from-source only (release.yml is unsigned)
