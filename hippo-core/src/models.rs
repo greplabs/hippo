@@ -259,8 +259,18 @@ pub struct CodeInfo {
     pub lines_of_code: u32,
     pub imports: Vec<String>,
     pub exports: Vec<String>,
+    /// Function/method DEFINITIONS (the back-compatible view used by symbol
+    /// search, auto-tagging and the UI). For the complete symbol inventory
+    /// (every definition kind plus call sites) see [`CodeInfo::symbols`].
     pub functions: Vec<FunctionInfo>,
     pub dependencies: Vec<String>,
+    /// The full tree-sitter symbol inventory for this file: every definition
+    /// (functions, methods, and type-level constructs) plus every call site.
+    /// This is the authoritative source projected into the indexed `symbols`
+    /// table. Defaulted so memories indexed before this field existed still
+    /// deserialize.
+    #[serde(default)]
+    pub symbols: Vec<CodeSymbol>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -270,6 +280,47 @@ pub struct FunctionInfo {
     pub line_end: u32,
     pub is_public: bool,
     pub doc_comment: Option<String>,
+    /// The symbol kind as named by the language (e.g. `function`, `method`).
+    /// Defaulted for memories serialized before this field existed.
+    #[serde(default)]
+    pub kind: String,
+}
+
+/// A single code symbol discovered by the tree-sitter parser: either a
+/// definition (`is_definition = true`) or a call site (`is_definition = false`).
+/// Line numbers are 1-based and taken directly from the AST node span.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CodeSymbol {
+    pub name: String,
+    /// Language-specific kind: `function`, `method`, `struct`, `enum`, `trait`,
+    /// `impl`, `class`, `interface`, `type`, `union`, `call`, `macro`.
+    pub kind: String,
+    pub line_start: u32,
+    pub line_end: u32,
+    pub is_definition: bool,
+    /// Whether this definition is exported / public in its language (`pub` in
+    /// Rust, a top-level non-underscore name in Python, an `export` in JS/TS).
+    /// Always false for call sites. Carried per-symbol so the `functions` view
+    /// never has to guess visibility by matching names across the exports list.
+    /// Defaulted for memories serialized before this field existed.
+    #[serde(default)]
+    pub is_exported: bool,
+}
+
+/// A symbol row as stored in and returned from the indexed `symbols` table.
+/// Carries the owning memory and file so callers (e.g. the `hippo code` CLI and
+/// MCP server in later PRs) can jump straight to the definition or call site.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SymbolRecord {
+    pub id: String,
+    pub memory_id: MemoryId,
+    pub name: String,
+    pub kind: String,
+    pub language: String,
+    pub path: PathBuf,
+    pub line_start: u32,
+    pub line_end: u32,
+    pub is_definition: bool,
 }
 
 /// A tag that can be applied to memories
