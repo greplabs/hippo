@@ -51,15 +51,10 @@ mod storage_tests {
         let local = Source::Local {
             root_path: PathBuf::from("/home/user/documents"),
         };
-        let gdrive = Source::GoogleDrive {
-            account_id: "test@gmail.com".to_string(),
-        };
 
         let json = serde_json::to_string(&local).unwrap();
         assert!(json.contains("Local"));
-
-        let json = serde_json::to_string(&gdrive).unwrap();
-        assert!(json.contains("GoogleDrive"));
+        assert!(json.contains("/home/user/documents"));
     }
 
     #[test]

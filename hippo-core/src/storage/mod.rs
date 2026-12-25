@@ -1022,24 +1022,16 @@ impl Storage {
 
         for (id, config_json) in rows {
             if let Ok(mut config) = serde_json::from_str::<SourceConfig>(&config_json) {
-                if std::mem::discriminant(&config.source) == std::mem::discriminant(source) {
-                    let source_path = match source {
-                        Source::Local { root_path } => root_path.to_string_lossy().to_string(),
-                        _ => continue,
-                    };
-                    let config_path = match &config.source {
-                        Source::Local { root_path } => root_path.to_string_lossy().to_string(),
-                        _ => continue,
-                    };
-                    if source_path == config_path {
-                        config.last_sync = Some(now);
-                        let new_json = serde_json::to_string(&config)?;
-                        db.execute(
-                            "UPDATE sources SET config_json = ?1, last_sync = ?2 WHERE id = ?3",
-                            params![new_json, now.to_rfc3339(), id],
-                        )?;
-                        break;
-                    }
+                let Source::Local { root_path } = source;
+                let Source::Local { root_path: config_root } = &config.source;
+                if root_path.to_string_lossy() == config_root.to_string_lossy() {
+                    config.last_sync = Some(now);
+                    let new_json = serde_json::to_string(&config)?;
+                    db.execute(
+                        "UPDATE sources SET config_json = ?1, last_sync = ?2 WHERE id = ?3",
+                        params![new_json, now.to_rfc3339(), id],
+                    )?;
+                    break;
                 }
             }
         }
@@ -1063,11 +1055,9 @@ impl Storage {
 
         for (id, config_json) in rows {
             if let Ok(mut config) = serde_json::from_str::<SourceConfig>(&config_json) {
-                let matches = match (source, &config.source) {
-                    (Source::Local { root_path: a }, Source::Local { root_path: b }) => a == b,
-                    _ => false,
-                };
-                if matches {
+                let Source::Local { root_path: a } = source;
+                let Source::Local { root_path: b } = &config.source;
+                if a == b {
                     config.sync_interval_secs = interval_secs;
                     let new_json = serde_json::to_string(&config)?;
                     db.execute(

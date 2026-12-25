@@ -625,9 +625,8 @@ impl FileWatcher {
         let sources = self.storage.list_sources().await?;
 
         for source_config in sources {
-            if let Source::Local { root_path } = &source_config.source {
-                self.watch(root_path, source_config.source.clone()).await?;
-            }
+            let Source::Local { root_path } = &source_config.source;
+            self.watch(root_path, source_config.source.clone()).await?;
         }
 
         // Emit started event

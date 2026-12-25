@@ -229,9 +229,9 @@ async fn load_data(hippo: &Hippo, app: &mut App) {
     if let Ok(sources) = hippo.list_sources().await {
         app.sources = sources
             .iter()
-            .map(|sc| match &sc.source {
-                hippo_core::Source::Local { root_path } => root_path.display().to_string(),
-                other => format!("{:?}", other),
+            .map(|sc| {
+                let hippo_core::Source::Local { root_path } = &sc.source;
+                root_path.display().to_string()
             })
             .collect();
     }

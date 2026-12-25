@@ -412,37 +412,24 @@ impl Indexer {
     /// Queue a source for indexing
     #[instrument(skip(self))]
     pub async fn queue_source(&self, source: Source) -> Result<()> {
-        match &source {
-            Source::Local { root_path } => {
-                println!("[Indexer] Queuing local path: {:?}", root_path);
-                info!("Queuing local path for indexing: {:?}", root_path);
-                self.task_tx
-                    .send(IndexTask::IndexPath(root_path.clone(), source))
-                    .await
-                    .map_err(|e| HippoError::Indexing(e.to_string()))?;
-                println!("[Indexer] Task queued successfully");
-            }
-            _ => {
-                println!("[Indexer] Cloud source not implemented: {:?}", source);
-                warn!("Cloud source indexing not yet implemented: {:?}", source);
-            }
-        }
+        let Source::Local { root_path } = &source;
+        println!("[Indexer] Queuing local path: {:?}", root_path);
+        info!("Queuing local path for indexing: {:?}", root_path);
+        self.task_tx
+            .send(IndexTask::IndexPath(root_path.clone(), source))
+            .await
+            .map_err(|e| HippoError::Indexing(e.to_string()))?;
+        println!("[Indexer] Task queued successfully");
         Ok(())
     }
 
     /// Sync a specific source
     pub async fn sync_source(&self, source: &Source) -> Result<()> {
-        match source {
-            Source::Local { root_path } => {
-                self.task_tx
-                    .send(IndexTask::IndexPath(root_path.clone(), source.clone()))
-                    .await
-                    .map_err(|e| HippoError::Indexing(e.to_string()))?;
-            }
-            _ => {
-                warn!("Cloud sync not yet implemented");
-            }
-        }
+        let Source::Local { root_path } = source;
+        self.task_tx
+            .send(IndexTask::IndexPath(root_path.clone(), source.clone()))
+            .await
+            .map_err(|e| HippoError::Indexing(e.to_string()))?;
         Ok(())
     }
 
