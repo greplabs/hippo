@@ -1,6 +1,24 @@
 # Hippo Roadmap
 
-> The Memory That Never Forgets - Product Development Timeline
+> Product direction and planned work — a statement of intent, not a commitment.
+
+> **Status banner (read first).** This roadmap is a historical planning document and is
+> out of date in its specifics. The actual workspace version is **1.2.0**, with
+> Session-16 work merged to `main`; see [CLAUDE.md](CLAUDE.md) and
+> [CHANGELOG.md](CHANGELOG.md) for the authoritative current state. The dated sections
+> and checkboxes below (e.g. "v0.2.0 Current Release", "Near-term v0.3.0") are an early
+> snapshot: several items are since **done** (FTS5 keyword search, Qdrant integration,
+> dark mode, favorites, bulk operations, saved searches, pagination, drag & drop),
+> while others remain **unbuilt or partial**. Reality checks that override anything
+> implied below:
+>
+> - Semantic search requires a separately installed **Ollama** and degrades *silently*
+>   (to hash embeddings) without it.
+> - Image "CLIP" embeddings are a **placeholder** (16×16 downsample), not real CLIP.
+> - The knowledge graph is **backend-only** — there is no D3/graph visualization UI.
+> - **Cloud sources** (Google Drive, iCloud, Dropbox, OneDrive, S3) are **not
+>   implemented** (enum variants only).
+> - There are **no prebuilt/signed binaries** — build from source.
 
 ## Version History
 

@@ -1,452 +1,278 @@
 <p align="center">
-  <img src="assets/hippo-logo.png" alt="Hippo Logo" width="120" height="120">
+  <img src="assets/hippo-icon.svg" alt="Hippo Logo" width="120" height="120">
 </p>
 
 <h1 align="center">Hippo</h1>
 
 <p align="center">
-  <strong>The Memory That Never Forgets</strong>
+  <strong>A local-first file indexer and search engine for your own machine.</strong>
 </p>
 
 <p align="center">
-  A local-first, AI-powered file organizer built with Rust + Tauri
+  Index your folders, search them fast, and keep every byte on your computer.
+  Local AI is optional and bolt-on, not required.
 </p>
 
 <p align="center">
-  <a href="#features">Features</a> •
-  <a href="#installation">Installation</a> •
+  <a href="#what-works-today">What works</a> •
+  <a href="#install">Install</a> •
+  <a href="#usage">Usage</a> •
+  <a href="#optional-local-ai-ollama">Optional AI</a> •
   <a href="#architecture">Architecture</a> •
-  <a href="#contributing">Contributing</a> •
-  <a href="#license">License</a>
+  <a href="#contributing">Contributing</a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/greplabs/hippo/actions/workflows/quick-ci.yml"><img src="https://github.com/greplabs/hippo/actions/workflows/quick-ci.yml/badge.svg" alt="CI"></a>
-  <img src="https://img.shields.io/badge/rust-1.70+-orange.svg" alt="Rust">
+  <a href="https://github.com/greplabs/hippo/actions/workflows/ci.yml"><img src="https://github.com/greplabs/hippo/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <img src="https://img.shields.io/badge/rust-stable-orange.svg" alt="Rust">
   <img src="https://img.shields.io/badge/tauri-2.0-blue.svg" alt="Tauri">
-  <img src="https://img.shields.io/badge/ollama-local_AI-purple.svg" alt="Ollama">
   <img src="https://img.shields.io/badge/license-MIT-green.svg" alt="License">
-  <img src="https://img.shields.io/badge/PRs-welcome-brightgreen.svg" alt="PRs Welcome">
 </p>
 
 ---
 
 ## What is Hippo?
 
-Hippo is a **privacy-first file organizer** that runs entirely on your machine. It indexes your files, extracts metadata, and uses local AI (via Ollama) to help you search, organize, and understand your digital life.
+Hippo indexes files from your local folders, extracts metadata, and gives you fast
+search across everything from a command line, an interactive terminal UI, or a
+desktop app. It runs entirely on your machine: no account, no cloud, no telemetry.
 
-**No cloud. No subscriptions. Your files, your data, your control.**
+The core indexing and search features work **offline with zero external services** —
+you only need a Rust toolchain to build it. Semantic/AI features are **optional** and
+require you to install [Ollama](https://ollama.com/) and pull a model yourself (see
+[Optional: Local AI](#optional-local-ai-ollama)); without it, Hippo falls back to
+keyword search.
 
+Three surfaces, one core library:
+
+- **CLI** (`hippo`) — scriptable commands for indexing, search, duplicates, watching.
+- **TUI** — an interactive terminal UI (ratatui) for browsing your index.
+- **Desktop GUI** — a Tauri 2 app with a no-build-step HTML/JS frontend.
+
+There is also an experimental REST API server (`hippo-web`) and WebAssembly bindings
+(`hippo-wasm`); these are less mature than the three surfaces above.
+
+## What works today
+
+Everything in this section works **offline, with no external services** (no Ollama, no
+network). It needs only the files on your disk.
+
+- **Local indexing** — walks your folders and indexes 70+ file extensions (images,
+  video, audio, documents, spreadsheets, presentations, code, archives). Parallel
+  batch processing, progress with ETA, and smart re-indexing that skips unchanged
+  files by mtime. Skips `.git`, `node_modules`, `.venv`, `__pycache__`, `target`,
+  `build`, `dist`.
+- **Fast keyword search** — SQLite **FTS5** full-text index with **BM25** ranking
+  (weighted: title > filename > tags > content). Supports `AND`/`OR`/`NOT`, quoted
+  phrases, and prefix queries, with cursor-based pagination.
+- **Fuzzy search** — Levenshtein-distance matching for typo tolerance.
+- **Metadata extraction** — EXIF for images (incl. GPS and dimensions), audio/video
+  duration, document info, and tree-sitter AST parsing for Rust/Python/JS/Go (imports,
+  functions, symbols).
+- **Tags, favorites, collections** — user/system/AI tag kinds, hierarchical tags,
+  colors, star/unstar, and virtual collections.
+- **Duplicate detection** — SHA-256 content hashing (large files are hashed by a
+  sampled prefix for speed) to find exact duplicates.
+- **Real-time file watching** — the `notify` crate re-indexes created/modified files
+  and removes deleted ones, with debouncing and pause/resume.
+- **Thumbnails** — two-tier cache (in-memory LRU + disk) for images; video frames via
+  `ffmpeg` and PDFs via `pdfium` when those tools are available.
+- **Desktop UI niceties** — grid/list views, type filters, sort, dark mode, bulk
+  operations (tag/rename/delete, export to JSON/CSV), saved searches, search history,
+  recent views, drag-and-drop folders, a system tray, and a global hotkey
+  (`Cmd+Shift+H`).
+
+## Optional: Local AI (Ollama)
+
+These features are **off by default and optional**. They require a separately
+installed [Ollama](https://ollama.com/) server and at least one pulled model. Result
+quality depends entirely on the model you run. If Ollama is unreachable, Hippo does
+**not** error — it silently falls back to a deterministic hash embedding, which keeps
+the app working but makes "semantic" results no better than keyword search. Treat
+semantic results as meaningful **only** when Ollama is actually running.
+
+With Ollama installed and a model pulled:
+
+- **Semantic & hybrid search** — text embeddings via `nomic-embed-text` (768-dim),
+  stored in Qdrant (with a SQLite fallback), combined with keyword search.
+- **RAG chat & text generation** — ask questions over your indexed files
+  (`gemma2:2b` by default).
+- **Document & code analysis** and **image captioning** (`llava`).
+
+```bash
+# One-time setup for the optional AI features
+ollama pull nomic-embed-text   # embeddings (~274 MB) — required for semantic search
+ollama pull gemma2:2b          # chat/generation (~1.6 GB)
+ollama pull llava              # optional: image captioning
 ```
-┌─────────────────────────────────────────────────────────────┐
-│  🦛 Hippo                                              ─ □ x │
-├─────────────────────────────────────────────────────────────┤
-│  🔍 Search your memories...                    [Images ▾]   │
-├─────────────────────────────────────────────────────────────┤
-│                                                             │
-│  ┌──────┐  ┌──────┐  ┌──────┐  ┌──────┐  ┌──────┐          │
-│  │ 📷   │  │ 📄   │  │ 💻   │  │ 🎵   │  │ 📁   │          │
-│  │photo │  │ doc  │  │ code │  │audio │  │folder│          │
-│  └──────┘  └──────┘  └──────┘  └──────┘  └──────┘          │
-│                                                             │
-│  137,000+ files indexed • 3 sources • AI Ready             │
-└─────────────────────────────────────────────────────────────┘
-```
 
-## Features
+> **Note on `hippo brain`:** the CLI auto-tagging command (`hippo brain`) is the one
+> AI feature that is **not** local — it calls the Anthropic **Claude API** and
+> requires an `ANTHROPIC_API_KEY`. It sends file content to a third party and may
+> incur cost. Everything else above runs locally through Ollama.
 
-### Core Features
-- **Instant Search** - SQL-powered full-text search across 100K+ files in milliseconds
-- **Semantic Search** - Vector similarity search powered by Qdrant
-- **Smart Tags** - Auto-generated tags based on file type, location, and AI analysis
-- **Multiple Sources** - Index Documents, Desktop, Downloads, or any folder
-- **File Preview** - Quick preview with metadata, thumbnails, and code syntax highlighting
-- **Real-time Watching** - Automatic re-indexing when files change
+## Not yet / experimental
 
-### AI Features (Local via Ollama - No API Key Required)
-- **Natural Language Search** - Ask questions about your files in plain English
-- **RAG-Powered Answers** - AI finds relevant documents and generates accurate responses
-- **Smart Organization** - AI suggests folder structures and categories
-- **Similar Files** - Discover related content using vector similarity
-- **Auto-Tagging** - AI-powered tag suggestions for new files
-- **Image Captioning** - Automatic descriptions for photos (llava:7b)
-- **Code Analysis** - Understand code structure and patterns
+To set expectations honestly, these are **not** working features:
 
-### Developer Features
-- **Syntax Highlighting** - Prism.js support for 20+ languages
-- **Code Preview** - View source code with proper formatting
-- **Git-Friendly** - Works alongside your version control
+- **Image semantic search is a placeholder.** The "image embedding" is a 16×16 pixel
+  downsample written into a vector — it is *not* CLIP and will not find visually
+  similar images meaningfully. Duplicate detection for images relies on exact SHA-256
+  hashing, not perceptual hashing.
+- **Knowledge-graph visualization is backend-only.** A mind-map/graph API exists in
+  the core (`get_mind_map`), but there is no D3/force-directed visualization in any
+  UI yet.
+- **Cloud sources are not implemented.** `GoogleDrive`, `iCloud`, `Dropbox`,
+  `OneDrive`, and `S3` exist only as enum variants for display; there is no connector,
+  auth, or sync. Only `Local` folders are indexed.
+- **Location map, smart collections, face clustering, natural-language file
+  operations** — planned, not built.
 
-### Technical Highlights
-- **100% Local** - All processing happens on your machine, no cloud required
-- **Privacy First** - Your files never leave your computer
-- **Blazing Fast** - Rust backend with SQLite + Qdrant for instant search
-- **Cross-Platform** - macOS, Windows, Linux support via Tauri 2.0
-- **Lightweight** - ~50MB app size, minimal resource usage
-- **Extensible** - Clean architecture for easy customization
+## Install
 
-## Installation
+**Build from source is the only supported install today. There are no prebuilt,
+signed, or notarized binaries.** A tag-triggered release workflow exists but does not
+produce signed/notarized installers, so treat anything it builds as unofficial.
 
 ### Prerequisites
 
-- [Rust](https://rustup.rs/) 1.70+
-- [Ollama](https://ollama.ai/) (for AI features)
-- [Docker](https://www.docker.com/) & Docker Compose (for web deployment)
+- [Rust](https://rustup.rs/) — a recent stable toolchain (CI builds on current stable).
+- Optional: [Ollama](https://ollama.com/) for the AI features above.
+- Optional: `ffmpeg` (video thumbnails) and a `pdfium` library (PDF thumbnails).
+- Optional: [Docker](https://www.docker.com/) for the web-server deployment.
 
-### Quick Start (Desktop App)
+### Build and run
 
 ```bash
-# Clone the repository
 git clone https://github.com/greplabs/hippo.git
 cd hippo
 
-# Pull the AI models (one-time setup)
-ollama pull nomic-embed-text  # Required: embeddings (274MB)
-ollama pull gemma2:2b         # Recommended: excellent quality (1.6GB)
-# Optional: ollama pull llava:7b  # For image analysis
+# Desktop app (requires the Tauri CLI: cargo install tauri-cli)
+cargo tauri dev            # or: cargo run -p hippo-tauri
 
-# Build and run
-cargo run --bin hippo-tauri
+# CLI
+cargo run -p hippo-cli -- --help
 ```
 
-### Vercel Deployment (Live Demo)
+## Usage
 
-Deploy a live demo of Hippo with static sample data:
+### CLI
+
+Hippo's CLI uses hippo-themed command names (each has plain-English aliases).
 
 ```bash
-# Install Vercel CLI
-npm install -g vercel
+cargo build -p hippo-cli            # binary at ./target/debug/hippo
 
-# Deploy from project root
-vercel
-
-# Production deployment
-vercel --prod
+hippo chomp ~/Documents             # index a folder   (aliases: eat, index, add)
+hippo sniff "vacation photos"       # keyword search   (aliases: search, find, s)
+hippo weight                        # index stats       (aliases: stats, info)
+hippo twins                         # find duplicates   (aliases: duplicates, dupes)
+hippo wade ~/Documents              # watch for changes (alias:  watch)
+hippo herd                          # list sources      (aliases: sources, folders)
+hippo tui                           # interactive terminal UI (alias: ui)
 ```
 
-Or click here: [![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https://github.com/greplabs/hippo)
-
-The demo uses the `demo/` directory with mock API responses and sample data.
-
-### Docker Deployment (Web Server)
-
-Deploy Hippo as a web service with Docker Compose:
+Optional AI commands (require Ollama, except `brain` which uses the Claude API):
 
 ```bash
-# Clone the repository
-git clone https://github.com/greplabs/hippo.git
-cd hippo
-
-# Configure environment variables
-cp .env.example .env
-# Edit .env to customize your setup (ports, paths, etc.)
-
-# Start services (Hippo Web + Qdrant)
-docker-compose up -d
-
-# View logs
-docker-compose logs -f hippo-web
-
-# Stop services
-docker-compose down
+hippo think "notes about taxes"     # semantic search   (aliases: semantic, ai-search)
+hippo kin <file>                    # find similar files (aliases: similar, related)
+hippo chat                          # RAG chat over your index (aliases: ask, rag)
+hippo brain ~/Documents             # auto-tag via Claude API (needs ANTHROPIC_API_KEY)
 ```
 
-The web interface will be available at `http://localhost:3000`.
+Run `hippo --help` for the full command list.
 
-#### Docker Configuration
+### Web server (Docker)
 
-**Customize indexed paths**: Edit `.env` and add your directories:
+`hippo-web` exposes a REST API and a web UI. It is the least mature surface; use it if
+you want a self-hosted/browser experience.
 
 ```bash
-# .env
-HIPPO_INDEX_PATH_1=/path/to/your/documents
-HIPPO_INDEX_PATH_2=/path/to/your/photos
-HIPPO_INDEX_PATH_3=/path/to/your/videos
-```
-
-Then update `docker-compose.yml` to mount these paths:
-
-```yaml
-volumes:
-  - /path/to/your/documents:/mnt/index/documents:ro
-  - /path/to/your/photos:/mnt/index/photos:ro
-  - /path/to/your/videos:/mnt/index/videos:ro
-```
-
-**Access Qdrant Web UI**: Navigate to `http://localhost:6333/dashboard`
-
-**Connect to Ollama on host**: Ollama running on your host machine is accessible via `http://host.docker.internal:11434`
-
-#### Development with Docker
-
-For development with hot reload:
-
-```bash
-# Start with development overrides
-docker-compose -f docker-compose.yml -f docker-compose.dev.yml up
-
-# This mounts your source code and rebuilds on changes
-# Using cargo-watch for automatic recompilation
-```
-
-#### Docker Services
-
-The Docker Compose stack includes:
-
-- **hippo-web**: Web server with REST API (port 3000)
-- **qdrant**: Vector database for semantic search (ports 6333, 6334)
-
-#### Health Checks
-
-Check service health:
-
-```bash
-# Hippo Web health endpoint
+cp .env.example .env            # configure ports/paths
+docker compose up -d            # starts hippo-web (:3000) + Qdrant (:6333/:6334)
 curl http://localhost:3000/health
-
-# Qdrant health
-curl http://localhost:6333/
 ```
 
-#### Resource Management
-
-Default resource limits (configurable in `.env`):
-
-- **Hippo Web**: 2 CPU cores, 2GB RAM
-- **Qdrant**: 1 CPU core, 1GB RAM
-
-Adjust in `.env`:
-
-```bash
-HIPPO_CPU_LIMIT=4.0
-HIPPO_MEM_LIMIT=4G
-```
-
-### CLI Usage
-
-Hippo also includes a fun CLI with hippo-themed commands:
-
-```bash
-# Build the CLI
-cargo build --bin hippo
-
-# Check your index stats
-./target/debug/hippo weight
-# => 137,339 memories indexed
-
-# Search for files
-./target/debug/hippo sniff "vacation photos"
-
-# Find duplicates
-./target/debug/hippo twins
-
-# Watch for file changes
-./target/debug/hippo wade
-
-# List your sources
-./target/debug/hippo herd
-```
+See [DOCKER.md](DOCKER.md) and [DEPLOYMENT.md](DEPLOYMENT.md) for details. A static
+demo with **mock** (not live) API responses lives in `demo/` and can be deployed to
+Vercel — see [VERCEL-QUICKSTART.md](VERCEL-QUICKSTART.md).
 
 ## Architecture
 
 ```
-┌─────────────────────────────────────────────────────────────────┐
-│                         HIPPO ARCHITECTURE                       │
-└─────────────────────────────────────────────────────────────────┘
-
-┌──────────────┐     ┌──────────────┐     ┌──────────────┐
-│   Tauri UI   │────▶│  hippo-tauri │────▶│  hippo-core  │
-│  (HTML/JS)   │     │   (Commands) │     │    (Rust)    │
-└──────────────┘     └──────────────┘     └──────────────┘
-                                                  │
-                     ┌────────────────────────────┼────────────────┐
-                     │                            │                │
-                     ▼                            ▼                ▼
-              ┌────────────┐              ┌────────────┐    ┌────────────┐
-              │   SQLite   │              │   Ollama   │    │  Indexer   │
-              │  (Storage) │              │    (AI)    │    │  (Files)   │
-              └────────────┘              └────────────┘    └────────────┘
-                     │                            │                │
-                     │                            │                │
-              ┌──────┴──────┐              ┌──────┴──────┐   ┌─────┴─────┐
-              │  Memories   │              │  Embeddings │   │  Sources  │
-              │    Tags     │              │     RAG     │   │  Watcher  │
-              │   Search    │              │    Chat     │   │  Extract  │
-              └─────────────┘              └─────────────┘   └───────────┘
+┌──────────────┐   ┌──────────────┐   ┌──────────────┐
+│  Surfaces    │   │              │   │              │
+│  CLI / TUI   │──▶│  hippo-core  │──▶│   SQLite     │  text/FTS5, metadata, tags
+│  Desktop GUI │   │   (Rust)     │   │  (+ FTS5)    │
+│  Web (REST)  │   │              │   └──────────────┘
+└──────────────┘   │              │   ┌──────────────┐
+                   │              │──▶│  Qdrant      │  vectors (optional; SQLite
+                   │              │   │  (optional)  │  fallback if unavailable)
+                   │              │   └──────────────┘
+                   │              │   ┌──────────────┐
+                   │              │──▶│  Ollama      │  embeddings / chat / vision
+                   └──────────────┘   │  (optional)  │  (optional, external)
+                                      └──────────────┘
 ```
 
-### Project Structure
+| Crate | Role |
+|-------|------|
+| `hippo-core` | Indexing, storage (SQLite + FTS5), search, embeddings, Ollama/AI, watcher, thumbnails, duplicates |
+| `hippo-cli` | Command-line interface + interactive TUI (ratatui) |
+| `hippo-tauri` | Desktop app (Tauri 2) with a standalone HTML/JS UI |
+| `hippo-web` | REST API server (experimental) |
+| `hippo-wasm` | WebAssembly bindings (experimental) |
 
-```
-hippo/
-├── hippo-core/          # Core Rust library
-│   └── src/
-│       ├── lib.rs       # Main API
-│       ├── models.rs    # Data types
-│       ├── storage/     # SQLite layer
-│       ├── search/      # Search engine
-│       ├── indexer/     # File discovery
-│       ├── embeddings/  # Vector search
-│       └── ollama/      # AI integration
-│
-├── hippo-tauri/         # Desktop app
-│   ├── src/main.rs      # Tauri commands
-│   └── ui/dist/         # Frontend (HTML/JS)
-│
-├── hippo-cli/           # Command-line interface
-│   └── src/main.rs      # CLI commands
-│
-└── docs/                # Documentation
-    └── ARCHITECTURE.md  # Detailed architecture
-```
+See [CLAUDE.md](CLAUDE.md) for the module-level map and [docs/](docs/) for deeper
+documentation.
 
-### Data Flow
+## Tech stack
 
-```
-File System                    Hippo                         User
-    │                           │                              │
-    │  ──── file changes ────▶  │                              │
-    │                           │                              │
-    │                     ┌─────┴─────┐                        │
-    │                     │  Indexer  │                        │
-    │                     │  Extract  │                        │
-    │                     │  Metadata │                        │
-    │                     └─────┬─────┘                        │
-    │                           │                              │
-    │                     ┌─────┴─────┐                        │
-    │                     │  Storage  │                        │
-    │                     │  SQLite   │                        │
-    │                     └─────┬─────┘                        │
-    │                           │                              │
-    │                     ┌─────┴─────┐                        │
-    │                     │  Search   │  ◀──── query ────────  │
-    │                     │  Engine   │  ────── results ────▶  │
-    │                     └─────┬─────┘                        │
-    │                           │                              │
-    │                     ┌─────┴─────┐                        │
-    │                     │  Ollama   │  ◀──── AI query ─────  │
-    │                     │   (AI)    │  ────── response ───▶  │
-    │                     └───────────┘                        │
-```
-
-## Tech Stack
-
-| Component | Technology | Purpose |
-|-----------|------------|---------|
-| Backend | Rust | Core logic, performance |
-| Desktop | Tauri 2.0 | Native app wrapper |
-| Database | SQLite + Qdrant | Storage & vector search |
-| AI | Ollama | Local LLM inference |
-| UI | Vanilla JS/CSS | Lightweight, no build step |
-| Embeddings | nomic-embed-text | Vector similarity (768-dim) |
-| Chat Model | gemma2:2b | Quality responses |
-| Vision | llava:7b | Image understanding |
+| Component | Technology |
+|-----------|------------|
+| Core | Rust (stable) |
+| Desktop | Tauri 2.0, vanilla HTML/JS/CSS (no build step) |
+| Storage | SQLite with FTS5; Qdrant for optional vector search |
+| AI (optional) | Ollama (`nomic-embed-text`, `gemma2:2b`, `llava`); Claude API for `hippo brain` |
 
 ## Performance
 
-Hippo is designed for speed:
+Keyword search is backed by SQLite FTS5, which stays fast on large indexes, and
+indexing runs in parallel batches with a fast path that skips embedding generation.
+We do **not** publish verified throughput numbers yet. [BENCHMARKS.md](BENCHMARKS.md)
+describes the one benchmark that actually exists (local Ollama tagging latency) and how
+to measure indexing/search on your own data — any single figure is machine-specific.
 
-| Operation | Time | Details |
-|-----------|------|---------|
-| Initial index | ~5 min | 100K files with metadata extraction |
-| Text search | <50ms | SQLite FTS5, 100K+ files |
-| Semantic search | <200ms | Qdrant vector similarity |
-| AI response | ~2s | With gemma2:2b (quality mode) |
-| Memory usage | ~100MB | Idle, scales with index size |
-| App size | ~50MB | Minimal dependencies |
+## Roadmap & direction
+
+The project is moving toward a **CLI-first, local code-aware search** experience while
+keeping the desktop GUI. Today that means fast local indexing plus tree-sitter AST
+parsing of code; **code-aware *semantic* search is a goal, not a shipped feature.**
+
+See [ROADMAP.md](ROADMAP.md) for the longer list. Items there are plans, not promises.
 
 ## Contributing
 
-We love contributions! See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.
-
-### Quick Contribution Guide
+Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ```bash
-# Fork and clone
-git clone https://github.com/YOUR_USERNAME/hippo.git
-
-# Create a branch
-git checkout -b feature/amazing-feature
-
-# Make your changes and test
-cargo test
-cargo run --bin hippo-tauri
-
-# Commit and push
-git commit -m "Add amazing feature"
-git push origin feature/amazing-feature
-
-# Open a Pull Request
+git checkout -b feature/your-change
+cargo fmt --all
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace
 ```
 
-### Areas We Need Help
-
-- [ ] Windows/Linux testing
-- [ ] More file type extractors
-- [ ] Thumbnail generation
-- [ ] Cloud sync (optional)
-- [ ] Localization
-- [ ] Accessibility improvements
-
-## Roadmap
-
-### Completed
-- [x] Core indexing & search (SQL + FTS5)
-- [x] Semantic vector search (Qdrant)
-- [x] AI chat with RAG integration
-- [x] Auto-tagging with Ollama
-- [x] Real-time file watching (notify crate)
-- [x] Image/video/PDF thumbnails
-- [x] Code syntax highlighting (Prism.js)
-- [x] Parallel CI/CD pipeline
-
-### Coming Soon
-- [ ] Dark mode theme toggle
-- [ ] Search history & saved searches
-- [ ] Streaming AI responses
-- [ ] Batch file analysis
-- [ ] Knowledge graph visualization
-
-### Future
-- [ ] Cloud integrations (Google Drive, iCloud, Dropbox)
-- [ ] Face clustering for photos
-- [ ] Mobile companion app
-- [ ] Browser extension
-- [ ] E2E encrypted sync
-
-## Documentation
-
-- [Deployment Guide](DEPLOYMENT.md) - Complete deployment guide (Vercel, Docker, Desktop)
-- [Docker Deployment Guide](DOCKER.md) - Comprehensive Docker documentation
-- [Docker Quick Start](QUICKSTART-DOCKER.md) - Get started in 5 minutes
-- [Contributing Guidelines](CONTRIBUTING.md) - How to contribute
-- [Architecture Overview](CLAUDE.md) - Detailed project structure
-
-## Acknowledgements
-
-Hippo is built on the shoulders of giants. Special thanks to:
-
-- [Tauri](https://tauri.app/) - Cross-platform desktop framework
-- [Rust](https://www.rust-lang.org/) - Systems programming language
-- [SQLite](https://www.sqlite.org/) - Embedded database
-- [Qdrant](https://qdrant.tech/) - Vector search engine
-- [Ollama](https://ollama.ai/) - Local AI model runner
-- [Prism.js](https://prismjs.com/) - Syntax highlighting
+CI (`.github/workflows/ci.yml`) runs workspace-wide clippy with `-D warnings`, the full
+test suite, a `wasm32-unknown-unknown` check, and `cargo deny`/`cargo audit`. Please
+make sure these pass locally before opening a PR.
 
 ## License
 
-MIT License - see [LICENSE](LICENSE) for details.
-
-Copyright (c) 2024-2025 [GrepLabs](https://github.com/greplabs)
-
-**Built with love by the GrepLabs team.**
+MIT — see [LICENSE](LICENSE). Copyright (c) 2024–2026 GrepLabs.
 
 ---
 
 <p align="center">
-  <sub>
-    🦛 Fun fact: Hippos can hold their breath underwater for up to 5 minutes.
-    <br>
-    Hippo (the app) can hold 100,000+ files in memory and never forget them!
-  </sub>
+  <sub>🦛 Hippos can hold their breath underwater for about five minutes. Hippo (the app) just holds your file index — locally.</sub>
 </p>
