@@ -41,6 +41,19 @@ pub enum IndexingStage {
     Complete,
 }
 
+/// Counts from a completed blocking index run ([`Indexer::index_path_blocking`]).
+/// Lets the CLI print one honest summary line after `index`/`chomp`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IndexSummary {
+    /// Files successfully stored during this run.
+    pub files: usize,
+    /// Code symbols (definitions + call sites) written to the symbol store.
+    pub symbols: usize,
+    /// Document/code chunks embedded during this run (0 in offline/fast mode,
+    /// which is what the CLI uses — no AI embeddings are generated).
+    pub chunks: usize,
+}
+
 /// Indexing progress information
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct IndexingProgress {
@@ -409,18 +422,55 @@ impl Indexer {
         &self.embedder
     }
 
-    /// Queue a source for indexing
+    /// Queue a source for indexing (fire-and-forget; the background worker owns
+    /// the walk). Used by the GUI/Tauri app so the UI stays responsive. The CLI
+    /// uses [`index_path_blocking`](Self::index_path_blocking) instead so that
+    /// `index` then `search` is never empty.
     #[instrument(skip(self))]
     pub async fn queue_source(&self, source: Source) -> Result<()> {
         let Source::Local { root_path } = &source;
-        println!("[Indexer] Queuing local path: {:?}", root_path);
         info!("Queuing local path for indexing: {:?}", root_path);
         self.task_tx
             .send(IndexTask::IndexPath(root_path.clone(), source))
             .await
             .map_err(|e| HippoError::Indexing(e.to_string()))?;
-        println!("[Indexer] Task queued successfully");
+        debug!("Task queued successfully");
         Ok(())
+    }
+
+    /// Index a source to completion, awaiting the full walk/parse/store, and
+    /// return the counts. Unlike [`queue_source`](Self::queue_source) (which
+    /// hands off to the background worker and returns immediately — and whose
+    /// worker is aborted when the `Indexer` drops), this blocks the caller until
+    /// indexing finishes. The CLI relies on this so a fresh `index` makes files
+    /// searchable before the process exits. Offline by default: no embeddings
+    /// are generated unless the config enables them.
+    pub async fn index_path_blocking(&self, source: Source) -> Result<IndexSummary> {
+        let Source::Local { root_path } = &source;
+        self.state.reset_progress().await;
+        *self.state.start_time.write().await = Some(std::time::Instant::now());
+
+        let result = Self::index_path_with_progress(
+            root_path,
+            &source,
+            &self.storage,
+            &self.embedder,
+            &self.config,
+            &self.state,
+            &self.progress_tx,
+        )
+        .await;
+
+        self.state
+            .update_progress(|p| {
+                p.stage = IndexingStage::Complete;
+            })
+            .await;
+        let _ = self
+            .progress_tx
+            .send(self.state.progress.read().await.clone());
+
+        result
     }
 
     /// Sync a specific source
@@ -458,6 +508,10 @@ impl Indexer {
 
         // Store it
         self.storage.upsert_memory(&memory).await?;
+
+        // Persist code symbols (offline, best-effort; clears stale rows on
+        // re-index via the watcher).
+        Self::store_symbols_for(&self.storage, &memory).await;
 
         // Generate and store embedding
         match self.embedder.embed_memory(&memory).await {
@@ -503,18 +557,23 @@ impl Indexer {
     /// document path, and persist the chunk rows + vectors. Replaces any existing
     /// chunks for the memory (safe for re-index). Best-effort: failures are
     /// logged and never abort indexing, and the whole-document embedding already
-    /// stored by the caller remains as a fallback.
-    async fn embed_and_store_chunks(storage: &Storage, embedder: &Embedder, memory: &Memory) {
+    /// stored by the caller remains as a fallback. Returns the number of chunk
+    /// rows persisted (0 when chunking does not apply to this memory).
+    async fn embed_and_store_chunks(
+        storage: &Storage,
+        embedder: &Embedder,
+        memory: &Memory,
+    ) -> usize {
         if !Self::is_text_bearing(&memory.kind) {
-            return;
+            return 0;
         }
 
         let text = match std::fs::read_to_string(&memory.path) {
             Ok(t) => t,
-            Err(_) => return, // binary / unreadable document: whole-doc embedding stands
+            Err(_) => return 0, // binary / unreadable document: whole-doc embedding stands
         };
         if text.trim().is_empty() {
-            return;
+            return 0;
         }
 
         let spans =
@@ -523,7 +582,7 @@ impl Indexer {
             // A single chunk == the whole document; the whole-doc embedding already
             // covers it. Clear any stale chunks left by a previous larger version.
             let _ = storage.delete_chunks(memory.id).await;
-            return;
+            return 0;
         }
 
         let chunks: Vec<Chunk> = spans
@@ -545,7 +604,7 @@ impl Indexer {
 
         if let Err(e) = storage.upsert_chunks(memory.id, &chunks).await {
             warn!("Failed to persist chunks for {}: {}", memory.id, e);
-            return;
+            return 0;
         }
 
         let texts: Vec<String> = chunks.iter().map(|c| c.text.clone()).collect();
@@ -561,6 +620,34 @@ impl Indexer {
                 }
             }
             Err(e) => warn!("Failed to embed chunks for {}: {}", memory.id, e),
+        }
+        // The chunk rows are persisted regardless of embedding success.
+        chunks.len()
+    }
+
+    /// Persist the tree-sitter code symbols for a memory to the indexed symbol
+    /// store. Pure, offline, network-free — runs in both fast and full indexing
+    /// modes. Returns the number of symbol rows written. Best-effort: a failure
+    /// is logged and never aborts indexing.
+    async fn store_symbols_for(storage: &Storage, memory: &Memory) -> usize {
+        let code = match &memory.metadata.code_info {
+            Some(code) => code,
+            None => return 0,
+        };
+        if code.symbols.is_empty() {
+            // Clear any stale rows from a previous version of this file.
+            let _ = storage.delete_symbols(memory.id).await;
+            return 0;
+        }
+        match storage
+            .upsert_symbols(memory.id, &memory.path, &code.language, &code.symbols)
+            .await
+        {
+            Ok(n) => n,
+            Err(e) => {
+                warn!("Failed to persist symbols for {}: {}", memory.id, e);
+                0
+            }
         }
     }
 
@@ -790,19 +877,18 @@ impl Indexer {
         state: Arc<IndexingState>,
         progress_tx: watch::Sender<IndexingProgress>,
     ) {
-        println!("[Indexer] Background worker started");
         info!("Indexer background worker started");
 
         while let Some(task) = rx.recv().await {
-            println!("[Indexer] Received task: {:?}", task);
+            debug!("Indexer received task: {:?}", task);
             match task {
                 IndexTask::IndexPath(path, source) => {
-                    println!("[Indexer] Starting to index: {:?}", path);
+                    debug!("Starting to index: {:?}", path);
                     // Reset progress for new indexing task
                     state.reset_progress().await;
                     *state.start_time.write().await = Some(std::time::Instant::now());
 
-                    if let Err(e) = Self::index_path_with_progress(
+                    match Self::index_path_with_progress(
                         &path,
                         &source,
                         &storage,
@@ -813,10 +899,11 @@ impl Indexer {
                     )
                     .await
                     {
-                        println!("[Indexer] Failed to index {:?}: {}", path, e);
-                        warn!("Failed to index path {:?}: {}", path, e);
-                    } else {
-                        println!("[Indexer] Finished indexing: {:?}", path);
+                        Ok(summary) => debug!(
+                            "Finished indexing {:?}: {} files, {} symbols, {} chunks",
+                            path, summary.files, summary.symbols, summary.chunks
+                        ),
+                        Err(e) => warn!("Failed to index path {:?}: {}", path, e),
                     }
 
                     // Mark as complete
@@ -831,13 +918,12 @@ impl Indexer {
                     debug!("Reindexing memory: {}", id);
                 }
                 IndexTask::Shutdown => {
-                    println!("[Indexer] Shutting down");
                     info!("Indexer shutting down");
                     break;
                 }
             }
         }
-        println!("[Indexer] Background worker stopped");
+        info!("Indexer background worker stopped");
     }
 
     /// Index all files in a path with progress tracking
@@ -849,17 +935,21 @@ impl Indexer {
         config: &IndexerConfig,
         state: &Arc<IndexingState>,
         progress_tx: &watch::Sender<IndexingProgress>,
-    ) -> Result<()> {
-        println!("[Indexer] Starting index of path: {:?}", path);
+    ) -> Result<IndexSummary> {
         info!("Starting index of path: {:?}", path);
 
         if !path.exists() {
-            println!("[Indexer] Path does not exist: {:?}", path);
+            debug!("Path does not exist: {:?}", path);
             return Err(HippoError::Indexing(format!(
                 "Path does not exist: {:?}",
                 path
             )));
         }
+
+        // Tallies for the blocking-index summary line.
+        let mut total_files = 0usize;
+        let mut total_symbols = 0usize;
+        let mut total_chunks = 0usize;
 
         // STAGE 1: Scanning
         state
@@ -926,11 +1016,6 @@ impl Indexer {
         };
 
         if skipped_count > 0 {
-            println!(
-                "[Indexer] Smart reindex: {} unchanged files skipped, {} files to process",
-                skipped_count,
-                files.len()
-            );
             info!(
                 "Smart reindex: {} unchanged files skipped, {} files to process",
                 skipped_count,
@@ -938,7 +1023,6 @@ impl Indexer {
             );
         }
 
-        println!("[Indexer] Found {} files to index", files.len());
         info!("Found {} files to index", files.len());
 
         // Set total count
@@ -957,11 +1041,7 @@ impl Indexer {
                 tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
             }
 
-            println!(
-                "[Indexer] Processing batch {} ({} files)",
-                batch_idx + 1,
-                batch.len()
-            );
+            debug!("Processing batch {} ({} files)", batch_idx + 1, batch.len());
 
             // Run the CPU/IO-heavy rayon batch (full-file hashing, image probing,
             // ffprobe subprocesses, read_to_string) inside spawn_blocking so we do
@@ -985,7 +1065,7 @@ impl Indexer {
             .await
             .map_err(|e| HippoError::Indexing(format!("Batch processing task failed: {}", e)))?;
 
-            println!("[Indexer] Processed {} memories from batch", memories.len());
+            debug!("Processed {} memories from batch", memories.len());
 
             // Store the whole batch in a SINGLE transaction (one commit instead
             // of one per row — the main indexing throughput win). Atomic: a
@@ -997,9 +1077,17 @@ impl Indexer {
                 })
                 .await;
 
-            if let Err(e) = storage.upsert_memories_batch(&memories).await {
-                println!("[Indexer] Failed to store memory batch: {}", e);
-                warn!("Failed to store memory batch: {}", e);
+            match storage.upsert_memories_batch(&memories).await {
+                Ok(()) => {
+                    total_files += memories.len();
+                    // Persist code symbols for every stored memory. Pure offline
+                    // parsing output — independent of embeddings, so this runs in
+                    // fast mode too (the CLI's path).
+                    for memory in &memories {
+                        total_symbols += Self::store_symbols_for(storage, memory).await;
+                    }
+                }
+                Err(e) => warn!("Failed to store memory batch: {}", e),
             }
 
             // Check for pause after the batch
@@ -1047,7 +1135,9 @@ impl Indexer {
 
                                 // Split into chunks and embed each chunk (if enabled).
                                 if config.chunking_enabled {
-                                    Self::embed_and_store_chunks(storage, embedder, memory).await;
+                                    total_chunks +=
+                                        Self::embed_and_store_chunks(storage, embedder, memory)
+                                            .await;
                                 }
 
                                 // Update progress counter
@@ -1095,8 +1185,9 @@ impl Indexer {
                                     }
 
                                     if config.chunking_enabled {
-                                        Self::embed_and_store_chunks(storage, embedder, memory)
-                                            .await;
+                                        total_chunks +=
+                                            Self::embed_and_store_chunks(storage, embedder, memory)
+                                                .await;
                                     }
                                 }
                                 Err(e) => {
@@ -1151,13 +1242,19 @@ impl Indexer {
                 }
             }
 
-            println!("[Indexer] Stored batch of {} files", memories.len());
+            debug!("Stored batch of {} files", memories.len());
             info!("Processed batch of {} files", memories.len());
         }
 
-        println!("[Indexer] Completed indexing path: {:?}", path);
-        info!("Completed indexing path: {:?}", path);
-        Ok(())
+        info!(
+            "Completed indexing path {:?}: {} files, {} symbols, {} chunks",
+            path, total_files, total_symbols, total_chunks
+        );
+        Ok(IndexSummary {
+            files: total_files,
+            symbols: total_symbols,
+            chunks: total_chunks,
+        })
     }
 
     /// Index all files in a path (backward compatibility wrapper)
@@ -1184,6 +1281,7 @@ impl Indexer {
             &progress_tx,
         )
         .await
+        .map(|_| ())
     }
 
     /// Auto-tag a batch of memories using Ollama with content-aware analysis
@@ -1202,8 +1300,8 @@ impl Indexer {
             return;
         }
 
-        println!(
-            "[Indexer] Auto-tagging {} files with content-aware AI",
+        debug!(
+            "Auto-tagging {} files with content-aware AI",
             memories.len()
         );
 
@@ -1445,7 +1543,7 @@ impl Indexer {
             debug!("Content-aware auto-tagged file: {}", filename);
         }
 
-        println!("[Indexer] Content-aware auto-tagging completed");
+        debug!("Content-aware auto-tagging completed");
     }
 
     /// Process a single file and extract metadata

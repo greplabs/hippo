@@ -401,17 +401,18 @@ async fn main() -> Result<()> {
             let source = Source::Local {
                 root_path: path.clone(),
             };
-            hippo.add_source(source).await?;
 
-            pb.finish_with_message("Done!");
-            print_success(&format!(
-                "Added {} to Hippo's memory",
-                path.display().to_string().bright_cyan()
-            ));
+            // Block until indexing completes so `sniff`/`search` immediately
+            // returns results (the GUI keeps using the background queue).
+            let started = std::time::Instant::now();
+            let summary = hippo.index_path_blocking(source).await?;
+            let elapsed = started.elapsed().as_secs_f64();
 
-            // Show stats
-            let stats = hippo.stats().await?;
-            print_info(&format!("Total memories: {}", stats.total_memories));
+            pb.finish_and_clear();
+            println!(
+                "indexed {} files, {} symbols, {} chunks in {:.1}s (offline)",
+                summary.files, summary.symbols, summary.chunks, elapsed
+            );
         }
 
         Commands::Sniff {

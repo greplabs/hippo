@@ -463,6 +463,32 @@ impl Storage {
             "#,
         )?;
 
+        // === Indexed code symbol store (additive; existing DBs keep working) ===
+        //
+        // One row per tree-sitter symbol (definition or call site) for every
+        // indexed code file. Indexed on `name` (symbol lookups) and `memory_id`
+        // (per-file cleanup on delete/reindex), so `find_definitions`/`find_calls`
+        // are indexed lookups rather than full-table scans. Created with
+        // IF NOT EXISTS so upgrading an existing database never drops data.
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS symbols (
+                id TEXT PRIMARY KEY,
+                memory_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                language TEXT NOT NULL,
+                path TEXT NOT NULL,
+                line_start INTEGER NOT NULL,
+                line_end INTEGER NOT NULL,
+                is_definition INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name);
+            CREATE INDEX IF NOT EXISTS idx_symbols_memory ON symbols(memory_id);
+            "#,
+        )?;
+
         Ok(())
     }
 
@@ -645,6 +671,7 @@ impl Storage {
             params![source_json],
         )?;
         Self::sweep_orphan_chunks(&db)?;
+        Self::sweep_orphan_symbols(&db)?;
         Ok(())
     }
 
@@ -674,6 +701,8 @@ impl Storage {
         }
         // Tear down the memory's chunk rows + chunk vectors (SQLite + Qdrant).
         self.delete_chunks(id).await?;
+        // Tear down the memory's code symbols.
+        self.delete_symbols(id).await?;
         Ok(())
     }
 
@@ -691,6 +720,7 @@ impl Storage {
         }
         if let Some(id) = id {
             self.delete_chunks(id).await?;
+            self.delete_symbols(id).await?;
         }
         Ok(())
     }
@@ -885,6 +915,7 @@ impl Storage {
             params![format!("{}%", path_prefix)],
         )?;
         Self::sweep_orphan_chunks(&db)?;
+        Self::sweep_orphan_symbols(&db)?;
         Ok(count)
     }
 
@@ -899,6 +930,7 @@ impl Storage {
             DELETE FROM embeddings;
             DELETE FROM chunks;
             DELETE FROM chunk_embeddings;
+            DELETE FROM symbols;
         "#,
         )?;
         Ok(())
@@ -1023,7 +1055,9 @@ impl Storage {
         for (id, config_json) in rows {
             if let Ok(mut config) = serde_json::from_str::<SourceConfig>(&config_json) {
                 let Source::Local { root_path } = source;
-                let Source::Local { root_path: config_root } = &config.source;
+                let Source::Local {
+                    root_path: config_root,
+                } = &config.source;
                 if root_path.to_string_lossy() == config_root.to_string_lossy() {
                     config.last_sync = Some(now);
                     let new_json = serde_json::to_string(&config)?;
@@ -1424,6 +1458,127 @@ impl Storage {
             }
         }
         Ok(())
+    }
+
+    // === Code symbol store ===
+
+    /// Replace all symbols for a memory in a single transaction (delete then
+    /// insert), mirroring [`upsert_chunks`](Self::upsert_chunks) — safe to call
+    /// on re-index. Returns the number of symbol rows written.
+    pub async fn upsert_symbols(
+        &self,
+        memory_id: MemoryId,
+        path: &std::path::Path,
+        language: &str,
+        symbols: &[CodeSymbol],
+    ) -> Result<usize> {
+        let mut db = self.get_db()?;
+        let tx = db.transaction()?;
+        let mid = memory_id.to_string();
+        tx.execute("DELETE FROM symbols WHERE memory_id = ?1", params![mid])?;
+        let path_str = path.to_string_lossy();
+        for s in symbols {
+            tx.execute(
+                r#"INSERT OR REPLACE INTO symbols
+                   (id, memory_id, name, kind, language, path, line_start, line_end, is_definition)
+                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"#,
+                params![
+                    uuid::Uuid::new_v4().to_string(),
+                    mid,
+                    s.name,
+                    s.kind,
+                    language,
+                    path_str.as_ref(),
+                    s.line_start as i64,
+                    s.line_end as i64,
+                    i64::from(s.is_definition),
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(symbols.len())
+    }
+
+    /// Find definition rows for an exact symbol name, optionally filtered by
+    /// language. Indexed lookup via `idx_symbols_name`.
+    pub async fn find_definitions(
+        &self,
+        name: &str,
+        language: Option<&str>,
+    ) -> Result<Vec<SymbolRecord>> {
+        self.find_symbols(name, language, true).await
+    }
+
+    /// Find call-site rows for an exact symbol name, optionally filtered by
+    /// language. Indexed lookup via `idx_symbols_name`.
+    pub async fn find_calls(
+        &self,
+        name: &str,
+        language: Option<&str>,
+    ) -> Result<Vec<SymbolRecord>> {
+        self.find_symbols(name, language, false).await
+    }
+
+    async fn find_symbols(
+        &self,
+        name: &str,
+        language: Option<&str>,
+        is_definition: bool,
+    ) -> Result<Vec<SymbolRecord>> {
+        let db = self.get_db()?;
+        // A single statement with a nullable language filter: `?3 IS NULL`
+        // matches any language, otherwise it restricts to the given one. The
+        // `name` index drives the lookup; the language check is a residual
+        // filter on the small matched set (never a full-table scan).
+        let mut stmt = db.prepare(
+            "SELECT id, memory_id, name, kind, language, path, line_start, line_end, is_definition
+             FROM symbols
+             WHERE name = ?1 AND is_definition = ?2 AND (?3 IS NULL OR language = ?3)
+             ORDER BY path, line_start",
+        )?;
+        let records: Vec<SymbolRecord> = stmt
+            .query_map(
+                params![name, i64::from(is_definition), language],
+                Self::row_to_symbol,
+            )?
+            .filter_map(|r| r.ok())
+            .collect();
+        Ok(records)
+    }
+
+    /// Delete every symbol row for a memory. Called on memory delete/reindex,
+    /// mirroring [`delete_chunks`](Self::delete_chunks).
+    pub async fn delete_symbols(&self, memory_id: MemoryId) -> Result<()> {
+        let db = self.get_db()?;
+        db.execute(
+            "DELETE FROM symbols WHERE memory_id = ?1",
+            params![memory_id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Delete symbol rows whose parent memory no longer exists. Used by the
+    /// bulk-delete paths (by path/source), mirroring `sweep_orphan_chunks`.
+    fn sweep_orphan_symbols(db: &Connection) -> Result<()> {
+        db.execute(
+            "DELETE FROM symbols WHERE memory_id NOT IN (SELECT id FROM memories)",
+            [],
+        )?;
+        Ok(())
+    }
+
+    fn row_to_symbol(row: &rusqlite::Row) -> std::result::Result<SymbolRecord, rusqlite::Error> {
+        Ok(SymbolRecord {
+            id: row.get(0)?,
+            memory_id: parse_uuid(&row.get::<_, String>(1)?)?,
+            name: row.get(2)?,
+            kind: row.get(3)?,
+            language: row.get(4)?,
+            path: PathBuf::from(row.get::<_, String>(5)?),
+            line_start: row.get::<_, i64>(6)? as u32,
+            line_end: row.get::<_, i64>(7)? as u32,
+            is_definition: row.get::<_, i64>(8)? != 0,
+        })
     }
 
     /// Durably store a chunk's embedding (SQLite source of truth) and write it

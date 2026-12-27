@@ -285,11 +285,26 @@ impl Hippo {
 
     // === Source Management ===
 
-    /// Add a new source to index
+    /// Add a new source to index.
+    ///
+    /// Fire-and-forget: registers the source and hands the walk to the
+    /// background worker. The GUI/Tauri app uses this so the UI stays
+    /// responsive. For a blocking, awaitable index (the CLI's path) use
+    /// [`index_path_blocking`](Self::index_path_blocking).
     pub async fn add_source(&self, source: Source) -> Result<()> {
         self.storage.add_source(source.clone()).await?;
         self.indexer.queue_source(source).await?;
         Ok(())
+    }
+
+    /// Register a source and index it to completion, returning the counts
+    /// (files, symbols, chunks). Unlike [`add_source`](Self::add_source), this
+    /// blocks until indexing finishes, so a fresh `index` makes files
+    /// searchable immediately — the fix for the CLI's "index then search
+    /// returns empty" problem. The GUI continues to use the background queue.
+    pub async fn index_path_blocking(&self, source: Source) -> Result<indexer::IndexSummary> {
+        self.storage.add_source(source.clone()).await?;
+        self.indexer.index_path_blocking(source).await
     }
 
     /// Remove a source and optionally delete indexed memories
