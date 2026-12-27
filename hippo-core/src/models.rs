@@ -245,6 +245,17 @@ pub struct MemoryMetadata {
     // Code specific
     pub code_info: Option<CodeInfo>,
 
+    /// Transient full source text of a code file, captured once during
+    /// extraction and carried to storage so the FTS `code_body` column can be
+    /// filled WITHOUT a second disk read on the storage mutex. `#[serde(skip)]`
+    /// — never persisted in `metadata_json` (the body lives only in the
+    /// dedicated FTS column), so it is `None` after any DB round-trip. A
+    /// metadata-only re-upsert (tag/favorite toggle) therefore carries `None`,
+    /// which the upsert treats as "keep the already-indexed body" rather than
+    /// wiping it.
+    #[serde(skip)]
+    pub full_text: Option<String>,
+
     // AI-generated
     pub ai_summary: Option<String>,
     pub ai_tags: Vec<String>,

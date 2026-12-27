@@ -115,7 +115,7 @@ fn exact_title_match_beats_higher_rrf() {
     let exact = candidate("report.txt", 0.40, Some("quarterly revenue"));
     let exact_id = exact.memory.id;
 
-    let out = reranker.rerank("quarterly revenue", vec![high, exact]);
+    let out = reranker.rerank("quarterly revenue", vec![high, exact], false);
 
     assert_eq!(
         out[0].memory.id, exact_id,
@@ -135,7 +135,7 @@ fn phrase_match_beats_scattered_terms() {
     let scattered = candidate("b.txt", 0.5, Some("learning to use a sewing machine"));
     let scattered_id = scattered.memory.id;
 
-    let out = reranker.rerank("machine learning", vec![scattered, phrase]);
+    let out = reranker.rerank("machine learning", vec![scattered, phrase], false);
 
     assert_eq!(
         out[0].memory.id, phrase_id,
@@ -157,7 +157,7 @@ fn favorite_breaks_tie() {
     let plain_id = plain.memory.id;
 
     // Put the non-favorite first so a win requires a real reorder.
-    let out = reranker.rerank("anything", vec![plain, fav]);
+    let out = reranker.rerank("anything", vec![plain, fav], false);
 
     assert_eq!(out[0].memory.id, fav_id, "favorite should win the tie");
     assert_eq!(out[1].memory.id, plain_id);
@@ -176,7 +176,7 @@ fn recency_breaks_tie() {
     old.memory.modified_at = Utc::now() - Duration::days(400); // old
     let old_id = old.memory.id;
 
-    let out = reranker.rerank("anything", vec![old, recent]);
+    let out = reranker.rerank("anything", vec![old, recent], false);
 
     assert_eq!(
         out[0].memory.id, recent_id,
@@ -202,6 +202,7 @@ fn disabled_is_identity() {
         input,
         /* enabled */ false,
         50,
+        /* code_aware */ false,
     );
 
     assert_eq!(ids(&out), expected, "disabled rerank must not reorder");
@@ -222,7 +223,14 @@ fn respects_candidate_cutoff() {
     let (c0id, c1id, c2id, c3id) = (c0.memory.id, c1.memory.id, c2.memory.id, c3.memory.id);
 
     // Cutoff of 2 → only c0, c1 are reranked; c2, c3 stay put.
-    let out = rerank_stage(&reranker, "exact query", vec![c0, c1, c2, c3], true, 2);
+    let out = rerank_stage(
+        &reranker,
+        "exact query",
+        vec![c0, c1, c2, c3],
+        true,
+        2,
+        false,
+    );
 
     let out_ids = ids(&out);
     assert_eq!(out.len(), 4);
@@ -246,7 +254,8 @@ fn exact_symbol_definition_beats_caller() {
     let definer = code_candidate("config.rs", 0.40, "rust", &["parse_config"], &[]);
     let definer_id = definer.memory.id;
 
-    let out = reranker.rerank("parse_config", vec![caller, definer]);
+    // code_aware = true: this is the `hippo code search` path.
+    let out = reranker.rerank("parse_config", vec![caller, definer], true);
 
     assert_eq!(
         out[0].memory.id, definer_id,
@@ -269,10 +278,64 @@ fn same_language_breaks_tie() {
     let py_id = py.memory.id;
 
     // Non-matching language first so a win requires a real reorder.
-    let out = reranker.rerank("rust config", vec![py, rs]);
+    // code_aware = true: this is the `hippo code search` path.
+    let out = reranker.rerank("rust config", vec![py, rs], true);
 
     assert_eq!(out[0].memory.id, rs_id, "rust query should prefer .rs");
     assert_eq!(out[1].memory.id, py_id);
+}
+
+/// Gating: the code signals must only fire in code-search context. A common
+/// English word that is also a symbol ("go") must NOT reorder general results.
+#[test]
+fn code_signals_are_gated_to_code_context() {
+    let reranker = HeuristicReranker::new();
+
+    // Equal fused scores; the code file DEFINES a symbol named "go".
+    let doc = candidate("notes.txt", 0.5, None);
+    let doc_id = doc.memory.id;
+    let code = code_candidate("runner.rs", 0.5, "rust", &["go"], &[]);
+    let code_id = code.memory.id;
+
+    // General search (code_aware = false): no code boost → equal → input order.
+    let general = reranker.rerank("go", vec![doc.clone(), code.clone()], false);
+    assert_eq!(
+        general[0].memory.id, doc_id,
+        "general search must NOT boost code files for the word 'go'"
+    );
+
+    // Code search (code_aware = true): the definer of `go` is lifted to the top.
+    let code_ctx = reranker.rerank("go", vec![doc, code], true);
+    assert_eq!(
+        code_ctx[0].memory.id, code_id,
+        "code search boosts the file defining the queried symbol"
+    );
+}
+
+/// A term negated by `NOT` must not drive the language/symbol boost, even in
+/// code context (`NOT rust` should not boost Rust files).
+#[test]
+fn not_negated_term_does_not_boost_its_language() {
+    let reranker = HeuristicReranker::new();
+
+    let rs = code_candidate("a.rs", 0.5, "rust", &["helper"], &[]);
+    let rs_id = rs.memory.id;
+    let doc = candidate("b.txt", 0.5, None);
+    let doc_id = doc.memory.id;
+
+    // `NOT rust`: the language term is negated → no boost → input order (doc).
+    let negated = reranker.rerank("NOT rust", vec![doc.clone(), rs.clone()], true);
+    assert_eq!(
+        negated[0].memory.id, doc_id,
+        "`NOT rust` must not boost Rust files"
+    );
+
+    // A positive `rust` query DOES boost the Rust file to the top.
+    let positive = reranker.rerank("rust", vec![doc, rs], true);
+    assert_eq!(
+        positive[0].memory.id, rs_id,
+        "a positive `rust` query boosts the Rust file"
+    );
 }
 
 /// The trait is object-safe and dispatches dynamically through `&dyn Reranker`.
@@ -286,7 +349,14 @@ fn trait_is_object_safe() {
     let b = candidate("b.txt", 0.9, Some("nothing relevant"));
 
     // Dispatch through the trait object (also exercises rerank_stage(&dyn ...)).
-    let out = rerank_stage(reranker.as_ref(), "hello world", vec![b, a], true, 50);
+    let out = rerank_stage(
+        reranker.as_ref(),
+        "hello world",
+        vec![b, a],
+        true,
+        50,
+        false,
+    );
     assert_eq!(out[0].memory.id, a_id);
 }
 
@@ -295,12 +365,12 @@ fn trait_is_object_safe() {
 fn trivial_inputs_unchanged() {
     let reranker = HeuristicReranker::new();
 
-    let empty: Vec<MemorySearchResult> = reranker.rerank("q", vec![]);
+    let empty: Vec<MemorySearchResult> = reranker.rerank("q", vec![], false);
     assert!(empty.is_empty());
 
     let one = vec![candidate("a.txt", 0.5, Some("solo"))];
     let one_id = one[0].memory.id;
-    let out = reranker.rerank("q", one);
+    let out = reranker.rerank("q", one, false);
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].memory.id, one_id);
 }

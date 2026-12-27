@@ -43,7 +43,18 @@ pub trait Reranker: Send + Sync {
     /// Re-order `candidates` for `query`, best-first. Implementations may also
     /// overwrite each result's `score` with the new rerank score; the caller
     /// treats the returned order (not the score magnitude) as authoritative.
-    fn rerank(&self, query: &str, candidates: Vec<MemorySearchResult>) -> Vec<MemorySearchResult>;
+    ///
+    /// `code_aware` enables code-specific signals (exact symbol-definition match,
+    /// same-language). It is set ONLY on the `hippo code search` path; the
+    /// general hybrid/GUI/web search passes `false` so a query that happens to be
+    /// a symbol or language name (`go`, `build`, `rust`) does not drag ordinary
+    /// results toward code files.
+    fn rerank(
+        &self,
+        query: &str,
+        candidates: Vec<MemorySearchResult>,
+        code_aware: bool,
+    ) -> Vec<MemorySearchResult>;
 
     /// Short name for logging / telemetry.
     fn name(&self) -> &'static str {
@@ -148,6 +159,7 @@ impl HeuristicReranker {
         c: &MemorySearchResult,
         max_base: f32,
         now: chrono::DateTime<Utc>,
+        code_aware: bool,
     ) -> f32 {
         let w = &self.weights;
 
@@ -233,28 +245,38 @@ impl HeuristicReranker {
             score += w.tag;
         }
 
-        // Code-aware signals. Only meaningful for code memories; everything they
-        // read (kind language + the tree-sitter symbol inventory) is already on
-        // the candidate, so this stays within the existing heuristic — no new
-        // trait, no retrieval, no model.
-        if let MemoryKind::Code { language, .. } = &c.memory.kind {
-            // Same-language: the query names this file's language.
-            if terms.iter().any(|t| lang_matches(language, t)) {
-                score += w.same_language;
-            }
-            // Exact symbol-name match: this file DEFINES a symbol equal to the
-            // whole query or one of its terms. The definition of `parse_config`
-            // should beat a file that merely mentions or calls it.
-            if let Some(code) = &c.memory.metadata.code_info {
-                let defines_match = code.symbols.iter().any(|s| {
-                    if !s.is_definition {
-                        return false;
+        // Code-aware signals. Gated to the code-search path (`code_aware`): the
+        // reranker is shared with general hybrid/GUI/web search, where boosting
+        // code files just because a query word is a symbol or language name
+        // ("go", "build", "rust") would be wrong. Everything these read (kind
+        // language + the tree-sitter symbol inventory) is already on the
+        // candidate — no new retrieval or model.
+        if code_aware {
+            if let MemoryKind::Code { language, .. } = &c.memory.kind {
+                // Positive terms for the code checks: FTS boolean operators are
+                // dropped, and a term negated by `NOT` is dropped too — so
+                // `NOT rust` does not boost Rust files and `a OR b` does not
+                // treat `or` as a language/symbol name.
+                let code_terms = positive_code_terms(terms);
+
+                // Same-language: the query positively names this file's language.
+                if code_terms.iter().any(|&t| lang_matches(language, t)) {
+                    score += w.same_language;
+                }
+                // Exact symbol-name match: this file DEFINES a symbol equal to
+                // the whole query or one of its (positive) terms. The definition
+                // of `parse_config` should beat a file that merely calls it.
+                if let Some(code) = &c.memory.metadata.code_info {
+                    let defines_match = code.symbols.iter().any(|s| {
+                        if !s.is_definition {
+                            return false;
+                        }
+                        let name = s.name.to_lowercase();
+                        name == query_lower || code_terms.iter().any(|&t| name == t)
+                    });
+                    if defines_match {
+                        score += w.symbol_exact;
                     }
-                    let name = s.name.to_lowercase();
-                    name == query_lower || terms.iter().any(|t| name == *t)
-                });
-                if defines_match {
-                    score += w.symbol_exact;
                 }
             }
         }
@@ -263,8 +285,31 @@ impl HeuristicReranker {
     }
 }
 
+/// The positive (boostable) terms for the code-aware signals: FTS boolean
+/// operators (`AND`/`OR`/`NEAR`) are removed, and any term immediately following
+/// `NOT` is dropped as negated. So `NOT rust` → `[]` (no Rust boost) while
+/// `parse AND config` → `[parse, config]`. Terms are already lowercased.
+fn positive_code_terms<'a>(terms: &[&'a str]) -> Vec<&'a str> {
+    let mut out = Vec::with_capacity(terms.len());
+    let mut negate_next = false;
+    for &t in terms {
+        match t {
+            "not" => negate_next = true,
+            "and" | "or" | "near" => {}
+            _ if negate_next => negate_next = false,
+            _ => out.push(t),
+        }
+    }
+    out
+}
+
 impl Reranker for HeuristicReranker {
-    fn rerank(&self, query: &str, candidates: Vec<MemorySearchResult>) -> Vec<MemorySearchResult> {
+    fn rerank(
+        &self,
+        query: &str,
+        candidates: Vec<MemorySearchResult>,
+        code_aware: bool,
+    ) -> Vec<MemorySearchResult> {
         if candidates.len() <= 1 {
             return candidates;
         }
@@ -285,7 +330,7 @@ impl Reranker for HeuristicReranker {
         let mut scored: Vec<(f32, MemorySearchResult)> = candidates
             .into_iter()
             .map(|c| {
-                let s = self.heuristic_score(&query_lower, &terms, &c, max_base, now);
+                let s = self.heuristic_score(&query_lower, &terms, &c, max_base, now, code_aware);
                 (s, c)
             })
             .collect();
@@ -318,12 +363,16 @@ impl Reranker for HeuristicReranker {
 /// * only the top `rerank_candidates` (by incoming fused order) are reranked;
 ///   the tail keeps its RRF order and is appended unchanged. The combined list
 ///   is NOT re-sorted, so the head (reranked) always precedes the tail.
+///
+/// `code_aware` is forwarded to the reranker to enable code-specific signals on
+/// the `hippo code search` path only (see [`Reranker::rerank`]).
 pub fn rerank_stage(
     reranker: &dyn Reranker,
     query: &str,
     mut results: Vec<MemorySearchResult>,
     enabled: bool,
     rerank_candidates: usize,
+    code_aware: bool,
 ) -> Vec<MemorySearchResult> {
     if !enabled || rerank_candidates == 0 || results.len() <= 1 {
         return results;
@@ -331,7 +380,7 @@ pub fn rerank_stage(
 
     let cutoff = rerank_candidates.min(results.len());
     let tail = results.split_off(cutoff);
-    let mut head = reranker.rerank(query, results);
+    let mut head = reranker.rerank(query, results, code_aware);
     head.extend(tail);
     head
 }
@@ -367,7 +416,12 @@ pub struct OnnxReranker {
 
 #[cfg(feature = "reranker-onnx")]
 impl Reranker for OnnxReranker {
-    fn rerank(&self, _query: &str, candidates: Vec<MemorySearchResult>) -> Vec<MemorySearchResult> {
+    fn rerank(
+        &self,
+        _query: &str,
+        candidates: Vec<MemorySearchResult>,
+        _code_aware: bool,
+    ) -> Vec<MemorySearchResult> {
         // TODO(reranker-onnx): real cross-encoder scoring. Scaffold = identity.
         candidates
     }

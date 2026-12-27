@@ -235,6 +235,63 @@ async fn fts_matches_a_token_deep_in_a_function_body() {
     assert!(empty.memories.is_empty());
 }
 
+// --------------- metadata-only re-upsert must not wipe the indexed code body
+
+/// Regression: a metadata-only re-upsert (tag/favorite toggle, re-index while
+/// the file is briefly unavailable) round-trips the memory through the DB, so it
+/// carries no in-memory `full_text`. The upsert must PRESERVE the already-indexed
+/// `code_body` (COALESCE) rather than overwriting it with NULL — otherwise
+/// full-body code search silently goes blind until a full reindex.
+#[tokio::test]
+async fn metadata_only_reupsert_preserves_code_body() {
+    // A token that lives only deep in the body (past the 256-char preview), so a
+    // match can only come from code_body, never text_preview.
+    let needle = "preservemarker";
+    let mut src = String::from("pub fn padded() -> u32 {\n    // ");
+    src.push_str(&"filler ".repeat(60));
+    src.push('\n');
+    src.push_str(&format!("    let {needle} = 7;\n    {needle}\n}}\n"));
+
+    let (storage, searcher, _proj, _data) = index_project(&[("lib.rs", &src)]).await;
+
+    // Body token is findable right after indexing.
+    let before = searcher.search_fts5(needle, None, 10).await.unwrap();
+    assert!(
+        !before.memories.is_empty(),
+        "body token indexed to start with"
+    );
+
+    // Simulate a tag/favorite re-upsert: the memory loaded from the DB has no
+    // in-memory body (full_text is #[serde(skip)]).
+    let mem = storage
+        .get_all_memories()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|m| m.path.to_string_lossy().ends_with("lib.rs"))
+        .expect("indexed lib.rs");
+    assert!(
+        mem.metadata.full_text.is_none(),
+        "a round-tripped memory carries no in-memory body"
+    );
+    assert!(
+        !mem.metadata
+            .text_preview
+            .clone()
+            .unwrap_or_default()
+            .contains(needle),
+        "needle is past the preview, so only code_body can match it"
+    );
+    storage.upsert_memory(&mem).await.unwrap();
+
+    // The body FTS must survive the metadata-only re-upsert (COALESCE kept it).
+    let after = searcher.search_fts5(needle, None, 10).await.unwrap();
+    assert!(
+        !after.memories.is_empty(),
+        "code_body must be preserved across a metadata-only re-upsert"
+    );
+}
+
 // ------------------- re-upsert keeps the external-content FTS index consistent
 
 /// Regression: `memories.id` is a TEXT primary key, so `INSERT OR REPLACE`
@@ -296,7 +353,11 @@ async fn hybrid_ranks_the_symbol_definition_first() {
     let (_storage, searcher, _proj, _data) =
         index_project(&[("config.rs", definer), ("app.rs", caller)]).await;
 
-    let results = searcher.hybrid_search("parse_config", 10).await.unwrap();
+    // The CLI `code search` path uses the code-aware hybrid (symbol boost on).
+    let results = searcher
+        .hybrid_search_code_aware("parse_config", 10)
+        .await
+        .unwrap();
     let order: Vec<String> = results
         .memories
         .iter()

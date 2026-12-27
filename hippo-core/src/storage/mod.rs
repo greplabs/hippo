@@ -525,25 +525,28 @@ impl Storage {
         }
     }
 
-    /// Maximum bytes of a code file read into the FTS `code_body` column. Guards
-    /// against a pathological generated/minified file blowing up the index; code
-    /// files are overwhelmingly far smaller than this.
+    /// Maximum bytes of a code body indexed into the FTS `code_body` column.
+    /// Guards against a pathological generated/minified file blowing up the
+    /// index; code files are overwhelmingly far smaller than this.
     const MAX_CODE_BODY_BYTES: usize = 1024 * 1024;
 
     /// Build the FTS `code_body` value for a memory: the file's defined symbol
     /// names followed by the full source text, so FTS5 can match a token that
     /// appears only deep inside a function body (past the 256-char text_preview).
     ///
-    /// Returns `None` for non-code memories and when the file cannot be read
-    /// (e.g. deleted since indexing) — a best-effort enrichment that degrades to
-    /// "no body FTS for this file" rather than failing the upsert. Reading here
-    /// (rather than threading the text through the model) keeps the value correct
-    /// across tag/favorite re-upserts, which carry no in-memory body.
+    /// The body is taken from `metadata.full_text` — the text ALREADY read once
+    /// during extraction (see `MemoryMetadata::full_text`) — so this does NO
+    /// disk I/O and can run outside the storage lock. `None` is returned for
+    /// non-code memories and for memories carrying no in-memory body (e.g. a
+    /// tag/favorite re-upsert, where the memory was round-tripped through the DB
+    /// and `full_text` is absent). A `None` here means "do not touch the stored
+    /// `code_body`" — the upsert COALESCEs it to the existing value rather than
+    /// wiping the previously-indexed body.
     fn build_code_body(memory: &Memory) -> Option<String> {
         if !matches!(memory.kind, MemoryKind::Code { .. }) {
             return None;
         }
-        let mut body = std::fs::read_to_string(&memory.path).ok()?;
+        let mut body = memory.metadata.full_text.clone()?;
         if body.len() > Self::MAX_CODE_BODY_BYTES {
             // Truncate on a char boundary at/below the cap.
             let mut cut = Self::MAX_CODE_BODY_BYTES;
@@ -573,8 +576,11 @@ impl Storage {
     // === Memory Operations ===
 
     pub async fn upsert_memory(&self, memory: &Memory) -> Result<()> {
+        // Compute code_body BEFORE taking the storage lock — it is pure in-memory
+        // work now, but keeping it out of the critical section is deliberate.
+        let code_body = Self::build_code_body(memory);
         let db = self.get_db()?;
-        Self::upsert_memory_in(&db, memory)
+        Self::upsert_memory_in(&db, memory, code_body.as_deref())
     }
 
     /// Insert-or-replace a batch of memories inside a SINGLE transaction.
@@ -589,10 +595,14 @@ impl Storage {
         if memories.is_empty() {
             return Ok(());
         }
+        // Build every code_body up front, OUTSIDE the lock, so no per-row work
+        // (and never a disk read) happens inside the transaction's critical
+        // section while other callers wait on the storage mutex.
+        let bodies: Vec<Option<String>> = memories.iter().map(Self::build_code_body).collect();
         let mut db = self.get_db()?;
         let tx = db.transaction()?;
-        for memory in memories {
-            Self::upsert_memory_in(&tx, memory)?;
+        for (memory, code_body) in memories.iter().zip(&bodies) {
+            Self::upsert_memory_in(&tx, memory, code_body.as_deref())?;
         }
         tx.commit()?;
         Ok(())
@@ -601,7 +611,11 @@ impl Storage {
     /// Shared insert-or-replace body, parameterised over the connection so it
     /// can run standalone (`upsert_memory`) or inside a transaction
     /// (`upsert_memories_batch`). `Transaction` derefs to `Connection`.
-    fn upsert_memory_in(db: &Connection, memory: &Memory) -> Result<()> {
+    ///
+    /// `code_body` is precomputed by the caller (outside the storage lock). When
+    /// `None`, the stored `code_body` is PRESERVED rather than overwritten, so a
+    /// metadata-only re-upsert never wipes the previously-indexed body.
+    fn upsert_memory_in(db: &Connection, memory: &Memory, code_body: Option<&str>) -> Result<()> {
         // Extract searchable fields
         let title = memory.metadata.title.clone().unwrap_or_default();
         let filename = memory
@@ -622,10 +636,6 @@ impl Storage {
             .collect::<Vec<_>>()
             .join(" ");
         let text_preview = memory.metadata.text_preview.clone();
-        // Full-body code text for FTS (symbol names + the file body), computed
-        // fresh on every upsert so tag/favorite re-upserts (which round-trip the
-        // memory through this same INSERT OR REPLACE) never blank it out.
-        let code_body = Self::build_code_body(memory);
 
         // UPSERT via ON CONFLICT(id) DO UPDATE — NOT `INSERT OR REPLACE`.
         //
@@ -664,7 +674,9 @@ impl Storage {
                    kind_name = excluded.kind_name,
                    tags_text = excluded.tags_text,
                    text_preview = excluded.text_preview,
-                   code_body = excluded.code_body"#,
+                   -- Preserve the already-indexed body when this upsert carries
+                   -- none (metadata-only re-upsert: tag/favorite toggle, import).
+                   code_body = COALESCE(excluded.code_body, memories.code_body)"#,
             params![
                 memory.id.to_string(),
                 memory.path.to_string_lossy(),

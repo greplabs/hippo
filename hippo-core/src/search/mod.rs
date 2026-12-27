@@ -819,7 +819,32 @@ impl Searcher {
     /// scale-free: each arm contributes `weight / (k + rank + 1)`, so the arm
     /// weights in `HybridSearchConfig` act as RRF arm weights. The keyword arm is
     /// the real FTS5 BM25 ranking (`search_fts5`), not the ad-hoc SQL scorer.
+    ///
+    /// This is the GENERAL path (CLI `sniff` hybrid, the desktop GUI, the web
+    /// API). It reranks WITHOUT the code-specific signals — see
+    /// [`hybrid_search_code_aware`](Self::hybrid_search_code_aware) for the
+    /// `hippo code search` path.
     pub async fn hybrid_search(&self, query: &str, limit: usize) -> Result<SearchResults> {
+        self.hybrid_search_inner(query, limit, false).await
+    }
+
+    /// Hybrid search with the code-aware reranker signals enabled (exact
+    /// symbol-definition match, same-language). Used ONLY by `hippo code search`
+    /// so a symbol/language-shaped word does not reorder general results.
+    pub async fn hybrid_search_code_aware(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<SearchResults> {
+        self.hybrid_search_inner(query, limit, true).await
+    }
+
+    async fn hybrid_search_inner(
+        &self,
+        query: &str,
+        limit: usize,
+        code_aware: bool,
+    ) -> Result<SearchResults> {
         let semantic_weight = self.hybrid_config.semantic_weight;
         let keyword_weight = self.hybrid_config.keyword_weight;
 
@@ -902,6 +927,7 @@ impl Searcher {
             results,
             self.rerank_enabled,
             self.rerank_candidates,
+            code_aware,
         );
         results.truncate(limit);
 

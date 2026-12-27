@@ -688,6 +688,15 @@ impl Hippo {
         self.searcher.search_fts5(query, None, limit).await
     }
 
+    /// Hybrid search with the code-aware reranker signals enabled — the
+    /// `hippo code search` default. Identical to [`hybrid_search`](Self::hybrid_search)
+    /// except an exact symbol-definition match and a same-language match boost
+    /// code results; general callers (GUI/web/`sniff`) must keep using
+    /// `hybrid_search` so those signals stay off their results.
+    pub async fn code_hybrid_search(&self, query: &str, limit: usize) -> Result<SearchResults> {
+        self.searcher.hybrid_search_code_aware(query, limit).await
+    }
+
     /// Definition sites for an exact symbol name, optionally restricted to a
     /// language (indexed lookup over the tree-sitter symbol store from PR-1).
     pub async fn find_definitions(

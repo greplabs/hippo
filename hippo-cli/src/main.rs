@@ -1558,7 +1558,8 @@ async fn code_search(
     let results: SearchResults = match mode {
         SearchMode::Lexical => hippo.lexical_search(query, k).await?,
         SearchMode::Semantic => hippo.semantic_search(query, k).await?,
-        SearchMode::Hybrid => hippo.hybrid_search(query, k).await?,
+        // Code-aware reranking (symbol/language signals) is scoped to this path.
+        SearchMode::Hybrid => hippo.code_hybrid_search(query, k).await?,
     };
     let hits = &results.memories;
 
@@ -1569,6 +1570,8 @@ async fn code_search(
         let arr: Vec<_> = hits
             .iter()
             .map(|r| {
+                // `line` is null when there is no literal location (a pure
+                // semantic/vector hit with no matched term in the body).
                 let (line, snippet) = locate_in_memory(&r.memory, query, &terms, &mut cache);
                 serde_json::json!({
                     "path": r.memory.path.display().to_string(),
@@ -1592,17 +1595,28 @@ async fn code_search(
 
     for r in hits {
         let (line, snippet) = locate_in_memory(&r.memory, query, &terms, &mut cache);
-        let location = loc(&r.memory.path, line);
+        // Omit `:line` when there is no literal match (vector-only hit), so an
+        // `$EDITOR +line` / fzf pipeline never jumps to a bogus line 1.
+        let location = match line {
+            Some(l) => loc(&r.memory.path, l),
+            None => r.memory.path.display().to_string(),
+        };
         if files_with_lines {
             println!("{}", location);
             continue;
         }
         let score = format!("{:.3}", r.score);
         if context == 0 {
-            println!("{}  {}  {}", location, score.dimmed(), snippet);
+            if snippet.is_empty() {
+                println!("{}  {}", location, score.dimmed());
+            } else {
+                println!("{}  {}  {}", location, score.dimmed(), snippet);
+            }
         } else {
             println!("{}  {}", location, score.dimmed());
-            print_context(&mut cache, &r.memory.path, line, context);
+            if let Some(l) = line {
+                print_context(&mut cache, &r.memory.path, l, context);
+            }
         }
     }
     Ok(())
@@ -1676,13 +1690,14 @@ fn query_terms(query: &str) -> Vec<String> {
 ///   2. else scan the body for the earliest query-term byte offset and convert
 ///      it to a line via [`byte_offset_to_line`] (the same conversion the
 ///      chunk `char_start` offsets use);
-///   3. else fall back to line 1.
+///   3. else `None` — there is NO literal location (e.g. a pure semantic/vector
+///      hit). The caller prints just the path rather than a bogus `:1`.
 fn locate_in_memory(
     mem: &Memory,
     query: &str,
     terms: &[String],
     cache: &mut FileCache,
-) -> (u32, String) {
+) -> (Option<u32>, String) {
     if let Some(code) = &mem.metadata.code_info {
         let q = query.trim().to_ascii_lowercase();
         if let Some(sym) = code
@@ -1691,15 +1706,15 @@ fn locate_in_memory(
             .find(|s| s.is_definition && s.name.to_ascii_lowercase() == q)
         {
             let text = cache.line(&mem.path, sym.line_start).unwrap_or_default();
-            return (sym.line_start, text.trim().to_string());
+            return (Some(sym.line_start), text.trim().to_string());
         }
     }
     if let Some(body) = cache.body(&mem.path) {
-        if let Some(hit) = scan_body(body, query, terms) {
-            return hit;
+        if let Some((line, text)) = scan_body(body, query, terms) {
+            return (Some(line), text);
         }
     }
-    (1, String::new())
+    (None, String::new())
 }
 
 /// Earliest byte offset of the full query or any term in `body`, as a 1-based
@@ -1794,5 +1809,101 @@ impl FileCache {
         let body = self.body(path)?;
         let idx = lineno.checked_sub(1)? as usize;
         body.lines().nth(idx).map(|s| s.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hippo_core::{CodeInfo, CodeSymbol, DocumentFormat};
+
+    fn code_mem(path: &str, defs: &[(&str, u32)]) -> Memory {
+        let mut m = Memory::new(
+            PathBuf::from(path),
+            Source::Local {
+                root_path: PathBuf::from("/x"),
+            },
+            MemoryKind::Code {
+                language: "rust".to_string(),
+                lines: 100,
+            },
+        );
+        m.metadata.code_info = Some(CodeInfo {
+            language: "rust".to_string(),
+            lines_of_code: 100,
+            imports: vec![],
+            exports: vec![],
+            functions: vec![],
+            dependencies: vec![],
+            symbols: defs
+                .iter()
+                .map(|(n, line)| CodeSymbol {
+                    name: (*n).to_string(),
+                    kind: "function".to_string(),
+                    line_start: *line,
+                    line_end: *line,
+                    is_definition: true,
+                    is_exported: true,
+                })
+                .collect(),
+        });
+        m
+    }
+
+    #[test]
+    fn query_terms_filters_operators_and_short_tokens() {
+        assert_eq!(query_terms("parse_config"), vec!["parse_config"]);
+        // FTS boolean operators and 1-char tokens are dropped.
+        assert_eq!(query_terms("NOT rust"), vec!["rust"]);
+        assert_eq!(query_terms("a OR build"), vec!["build"]);
+        // Surrounding quotes/punctuation are stripped.
+        assert_eq!(query_terms("\"render\""), vec!["render"]);
+    }
+
+    #[test]
+    fn scan_body_finds_term_line_and_reports_none_when_absent() {
+        let body = "fn a() {}\nfn target() {}\nfn c() {}\n";
+        let (line, text) = scan_body(body, "target", &["target".to_string()]).unwrap();
+        assert_eq!(line, 2);
+        assert_eq!(text, "fn target() {}");
+        // A token that appears nowhere yields no location.
+        assert!(scan_body(body, "absent", &["absent".to_string()]).is_none());
+    }
+
+    #[test]
+    fn line_text_at_returns_the_containing_line() {
+        let body = "alpha\nbeta\ngamma\n";
+        let off = body.find("beta").unwrap();
+        assert_eq!(line_text_at(body, off), "beta");
+    }
+
+    #[test]
+    fn locate_jumps_to_symbol_definition_line() {
+        // Even with the file absent on disk, a defined-symbol query resolves to
+        // the symbol's declaration line (text is best-effort/empty).
+        let mem = code_mem("/nonexistent/foo.rs", &[("foo", 42)]);
+        let mut cache = FileCache::default();
+        let (line, _text) = locate_in_memory(&mem, "foo", &query_terms("foo"), &mut cache);
+        assert_eq!(line, Some(42));
+    }
+
+    #[test]
+    fn locate_returns_none_when_no_literal_match() {
+        // Non-code memory, unreadable path, query not present anywhere: there is
+        // no literal location, so the caller must NOT print `:1`.
+        let mem = Memory::new(
+            PathBuf::from("/nonexistent/notes.txt"),
+            Source::Local {
+                root_path: PathBuf::from("/x"),
+            },
+            MemoryKind::Document {
+                format: DocumentFormat::PlainText,
+                page_count: None,
+            },
+        );
+        let mut cache = FileCache::default();
+        let (line, text) = locate_in_memory(&mem, "whatever", &query_terms("whatever"), &mut cache);
+        assert_eq!(line, None);
+        assert!(text.is_empty());
     }
 }

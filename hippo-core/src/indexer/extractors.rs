@@ -404,6 +404,9 @@ fn extract_code_metadata(path: &Path, language: &str, metadata: &mut MemoryMetad
 
     metadata.code_info = Some(code_info);
     metadata.text_preview = Some(content.chars().take(MAX_TEXT_PREVIEW_CHARS).collect());
+    // Carry the body already in hand to storage for full-body FTS (code_body),
+    // so the upsert never re-reads the file from disk under the storage lock.
+    metadata.full_text = Some(content);
 
     Ok(())
 }
