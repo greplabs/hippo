@@ -94,6 +94,58 @@ pub enum ChunkRollup {
     TopNMean(usize),
 }
 
+/// 1-based line number containing `byte_offset` within `text`.
+///
+/// This is the conversion from the BYTE offsets carried by [`Chunk`]
+/// (`char_start`/`char_end`) and by match positions in a file body to the
+/// `path:line` coordinates code tooling (editors, `fzf`, grep pipelines) expect.
+/// The offset is clamped to `text.len()`, so an out-of-range offset maps to the
+/// last line rather than panicking. Counting is over raw bytes, so it is correct
+/// regardless of multi-byte UTF-8 (newlines are single-byte `\n`).
+pub fn byte_offset_to_line(text: &str, byte_offset: usize) -> u32 {
+    let end = byte_offset.min(text.len());
+    let newlines = text.as_bytes()[..end]
+        .iter()
+        .filter(|&&b| b == b'\n')
+        .count();
+    newlines as u32 + 1
+}
+
+/// Canonicalize a language name or shorthand to a stable grouping key.
+///
+/// Maps every spelling/variant of a language onto one key so that the `hippo
+/// code --lang` filter and the reranker's same-language signal agree on what
+/// "the same language" means:
+/// * `rust`, `rs` → `rust`
+/// * `python`, `py`, `pyi` → `python`
+/// * `javascript`, `js`, `jsx`, `mjs`, `cjs`, `javascript-react` → `javascript`
+/// * `typescript`, `ts`, `tsx`, `mts`, `cts`, `typescript-react` → `typescript`
+///
+/// Unknown inputs return their own lowercased form, so e.g. `go` still matches
+/// `go`. Note `.jsx`/`.tsx` files are stored as `javascript-react`/
+/// `typescript-react`; grouping them under `javascript`/`typescript` is why the
+/// `--lang` filter matches on the canonical key rather than the raw string.
+pub fn canonical_lang(s: &str) -> String {
+    let lower = s.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "rust" | "rs" => "rust".to_string(),
+        "python" | "py" | "pyi" => "python".to_string(),
+        "javascript" | "js" | "jsx" | "mjs" | "cjs" | "javascript-react" => {
+            "javascript".to_string()
+        }
+        "typescript" | "ts" | "tsx" | "mts" | "cts" | "typescript-react" => {
+            "typescript".to_string()
+        }
+        _ => lower,
+    }
+}
+
+/// Whether a stored language string and a user-supplied language/shorthand name
+/// the same language, compared on their [`canonical_lang`] keys.
+pub fn lang_matches(stored: &str, user: &str) -> bool {
+    canonical_lang(stored) == canonical_lang(user)
+}
+
 /// The type/category of a memory
 /// The type/category of a memory
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -192,6 +244,17 @@ pub struct MemoryMetadata {
 
     // Code specific
     pub code_info: Option<CodeInfo>,
+
+    /// Transient full source text of a code file, captured once during
+    /// extraction and carried to storage so the FTS `code_body` column can be
+    /// filled WITHOUT a second disk read on the storage mutex. `#[serde(skip)]`
+    /// — never persisted in `metadata_json` (the body lives only in the
+    /// dedicated FTS column), so it is `None` after any DB round-trip. A
+    /// metadata-only re-upsert (tag/favorite toggle) therefore carries `None`,
+    /// which the upsert treats as "keep the already-indexed body" rather than
+    /// wiping it.
+    #[serde(skip)]
+    pub full_text: Option<String>,
 
     // AI-generated
     pub ai_summary: Option<String>,
@@ -831,6 +894,40 @@ impl VacuumStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn byte_offset_to_line_maps_offsets() {
+        let text = "fn a() {}\nfn b() {}\nfn c() {}\n";
+        // Offset 0 is line 1; the first char after the first newline is line 2.
+        assert_eq!(byte_offset_to_line(text, 0), 1);
+        assert_eq!(byte_offset_to_line(text, 9), 1); // the '\n' itself still line 1
+        assert_eq!(byte_offset_to_line(text, 10), 2); // first byte of line 2
+        assert_eq!(byte_offset_to_line(text, text.find("fn c").unwrap()), 3);
+        // Out-of-range offsets clamp to the last line instead of panicking.
+        assert_eq!(byte_offset_to_line(text, 10_000), 4);
+        assert_eq!(byte_offset_to_line("", 0), 1);
+    }
+
+    #[test]
+    fn canonical_lang_groups_variants() {
+        for s in ["rust", "RS", "  rs  "] {
+            assert_eq!(canonical_lang(s), "rust");
+        }
+        assert_eq!(canonical_lang("py"), "python");
+        for s in ["js", "jsx", "javascript", "javascript-react", "mjs"] {
+            assert_eq!(canonical_lang(s), "javascript");
+        }
+        for s in ["ts", "tsx", "typescript", "typescript-react"] {
+            assert_eq!(canonical_lang(s), "typescript");
+        }
+        // Unknown languages fall through to their lowercased selves.
+        assert_eq!(canonical_lang("Go"), "go");
+        // The stored jsx/tsx strings group under js/ts for the --lang filter.
+        assert!(lang_matches("javascript-react", "js"));
+        assert!(lang_matches("typescript-react", "ts"));
+        assert!(lang_matches("rust", "RS"));
+        assert!(!lang_matches("rust", "python"));
+    }
 
     #[test]
     fn test_tag_simple() {

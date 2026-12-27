@@ -352,6 +352,7 @@ fn create_test_memory(path: &str, kind: MemoryKind, tags: Vec<&str>) -> Memory {
             text_preview: None,
             word_count: None,
             code_info: None,
+            full_text: None,
             ai_summary: None,
             ai_tags: vec![],
             scene_tags: vec![],

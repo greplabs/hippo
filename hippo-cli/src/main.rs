@@ -6,9 +6,13 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use colored::Colorize;
 use dialoguer::Confirm;
-use hippo_core::{ClaudeClient, Hippo, SearchQuery, Source, Tag, TagFilter, TagFilterMode};
+use hippo_core::{
+    byte_offset_to_line, lang_matches, ClaudeClient, Hippo, Memory, MemoryKind, OllamaClient,
+    SearchQuery, SearchResults, Source, SymbolRecord, Tag, TagFilter, TagFilterMode,
+};
 use indicatif::{ProgressBar, ProgressStyle};
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use tabled::{Table, Tabled};
 
 const HIPPO_ART: &str = r#"
@@ -84,6 +88,12 @@ enum Commands {
         /// Limit results
         #[arg(short, long, default_value = "10")]
         limit: usize,
+    },
+
+    /// Code-aware search over the indexed symbol store + full code bodies
+    Code {
+        #[command(subcommand)]
+        command: CodeCommand,
     },
 
     /// Find similar files - discover related content
@@ -196,6 +206,67 @@ enum Commands {
     /// Launch the interactive TUI - browse and manage files visually
     #[command(alias = "ui", alias = "interactive")]
     Tui,
+}
+
+/// Subcommands of `hippo code`: plain verbs over the symbol index + code bodies.
+#[derive(Subcommand)]
+enum CodeCommand {
+    /// Show where a symbol is DEFINED — grep-style `path:line  <kind> <name>`
+    Def {
+        /// Symbol name (exact match)
+        symbol: String,
+        /// Restrict to a language: rust|py|js|ts (aliases rs/python/javascript/typescript)
+        #[arg(long)]
+        lang: Option<String>,
+        /// Emit JSON instead of grep-style lines
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Show CALL SITES of a symbol — `path:line  <tag>  <call line>` (calls, not the def)
+    #[command(alias = "callers", alias = "uses")]
+    Refs {
+        /// Symbol name (exact match)
+        symbol: String,
+        /// Restrict to a language: rust|py|js|ts
+        #[arg(long)]
+        lang: Option<String>,
+        /// Emit JSON instead of grep-style lines
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Full-body code search — ranked `path:line  <score>  <snippet>`
+    Search {
+        /// Search query (keywords, phrases, or a symbol name)
+        query: String,
+        /// Max number of results
+        #[arg(short = 'k', long = "limit", default_value = "10")]
+        k: usize,
+        /// Context lines to show around the matched line (grep -C)
+        #[arg(short = 'C', long = "context", default_value = "0")]
+        context: usize,
+        /// Ranking mode
+        #[arg(long, value_enum, default_value = "hybrid")]
+        mode: SearchMode,
+        /// Emit JSON
+        #[arg(long)]
+        json: bool,
+        /// Print only `path:line` per hit (for fzf / $EDITOR pipelines)
+        #[arg(long = "files-with-lines")]
+        files_with_lines: bool,
+    },
+}
+
+/// Ranking backend for `hippo code search`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum SearchMode {
+    /// FTS5/BM25 + semantic + RRF + code-aware reranker (recommended default).
+    Hybrid,
+    /// Pure FTS5/BM25 keyword search. Fully offline, no embeddings.
+    Lexical,
+    /// Pure vector search over chunk embeddings (best with Ollama running).
+    Semantic,
 }
 
 #[derive(Tabled)]
@@ -1352,10 +1423,487 @@ async fn main() -> Result<()> {
                 print_info("Cancelled");
             }
         }
+        Commands::Code { command } => {
+            run_code(&hippo, command).await?;
+        }
         Commands::Tui => {
             tui::run(&hippo).await?;
         }
     }
 
     Ok(())
+}
+
+// ============================================================================
+// `hippo code` — code-aware CLI over the symbol index + full-body FTS.
+//
+// Output grammar (all verbs lead with `path:line` as the first column so output
+// pipes straight into fzf / `$EDITOR +line file`):
+//   code def    →  path:line  <kind> <name>
+//   code refs   →  path:line  <tag>  <call line text>     (tag: call | test)
+//   code search →  path:line  <score>  <matched line>     (+ grep-style -C ctx)
+// ============================================================================
+
+async fn run_code(hippo: &Hippo, command: CodeCommand) -> Result<()> {
+    match command {
+        CodeCommand::Def { symbol, lang, json } => {
+            code_def(hippo, &symbol, lang.as_deref(), json).await
+        }
+        CodeCommand::Refs { symbol, lang, json } => {
+            code_refs(hippo, &symbol, lang.as_deref(), json).await
+        }
+        CodeCommand::Search {
+            query,
+            k,
+            context,
+            mode,
+            json,
+            files_with_lines,
+        } => code_search(hippo, &query, k, context, mode, json, files_with_lines).await,
+    }
+}
+
+/// `hippo code def <symbol>` — where a symbol is DEFINED.
+async fn code_def(hippo: &Hippo, symbol: &str, lang: Option<&str>, json: bool) -> Result<()> {
+    let mut records = hippo.find_definitions(symbol, None).await?;
+    // The storage lookup is exact-name and language-exact; we filter CLI-side on
+    // the CANONICAL language so `--lang js` also matches `.jsx` (javascript-react)
+    // and `--lang ts` matches `.tsx`. Records already arrive ordered by path/line.
+    if let Some(l) = lang {
+        records.retain(|r| lang_matches(&r.language, l));
+    }
+
+    if json {
+        let arr: Vec<_> = records.iter().map(symbol_json).collect();
+        println!("{}", serde_json::to_string_pretty(&arr).unwrap_or_default());
+        return Ok(());
+    }
+
+    if records.is_empty() {
+        print_info(&format!("No definitions found for '{}'", symbol));
+        return Ok(());
+    }
+    for r in &records {
+        println!(
+            "{}  {} {}",
+            loc(&r.path, r.line_start),
+            r.kind.dimmed(),
+            r.name.bright_white()
+        );
+    }
+    Ok(())
+}
+
+/// `hippo code refs <symbol>` — call sites (not the definition).
+async fn code_refs(hippo: &Hippo, symbol: &str, lang: Option<&str>, json: bool) -> Result<()> {
+    let mut records = hippo.find_calls(symbol, None).await?;
+    if let Some(l) = lang {
+        records.retain(|r| lang_matches(&r.language, l));
+    }
+
+    let mut cache = FileCache::default();
+
+    if json {
+        let arr: Vec<_> = records
+            .iter()
+            .map(|r| {
+                let text = cache.line(&r.path, r.line_start).unwrap_or_default();
+                serde_json::json!({
+                    "path": r.path.display().to_string(),
+                    "line": r.line_start,
+                    "name": r.name,
+                    "language": r.language,
+                    "tag": ref_tag(&r.path),
+                    "text": text.trim(),
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&arr).unwrap_or_default());
+        return Ok(());
+    }
+
+    if records.is_empty() {
+        print_info(&format!("No call sites found for '{}'", symbol));
+        return Ok(());
+    }
+    for r in &records {
+        let text = cache.line(&r.path, r.line_start).unwrap_or_default();
+        let tag = ref_tag(&r.path);
+        let tag_c = if tag == "test" {
+            tag.bright_yellow()
+        } else {
+            tag.bright_blue()
+        };
+        println!("{}  {}  {}", loc(&r.path, r.line_start), tag_c, text.trim());
+    }
+    Ok(())
+}
+
+/// `hippo code search <query>` — full-body code search, ranked.
+async fn code_search(
+    hippo: &Hippo,
+    query: &str,
+    k: usize,
+    context: usize,
+    mode: SearchMode,
+    json: bool,
+    files_with_lines: bool,
+) -> Result<()> {
+    // The semantic leg is an optional Ollama boost: warn (don't fail) when it is
+    // unavailable so results are understood as keyword-dominant.
+    if matches!(mode, SearchMode::Hybrid | SearchMode::Semantic) {
+        maybe_notice_ollama(mode).await;
+    }
+
+    let results: SearchResults = match mode {
+        SearchMode::Lexical => hippo.lexical_search(query, k).await?,
+        SearchMode::Semantic => hippo.semantic_search(query, k).await?,
+        // Code-aware reranking (symbol/language signals) is scoped to this path.
+        SearchMode::Hybrid => hippo.code_hybrid_search(query, k).await?,
+    };
+    let hits = &results.memories;
+
+    let terms = query_terms(query);
+    let mut cache = FileCache::default();
+
+    if json {
+        let arr: Vec<_> = hits
+            .iter()
+            .map(|r| {
+                // `line` is null when there is no literal location (a pure
+                // semantic/vector hit with no matched term in the body).
+                let (line, snippet) = locate_in_memory(&r.memory, query, &terms, &mut cache);
+                serde_json::json!({
+                    "path": r.memory.path.display().to_string(),
+                    "line": line,
+                    "score": r.score,
+                    "snippet": snippet,
+                    "name": r.memory.path.file_name()
+                        .map(|f| f.to_string_lossy().to_string()).unwrap_or_default(),
+                    "language": code_language(&r.memory),
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&arr).unwrap_or_default());
+        return Ok(());
+    }
+
+    if hits.is_empty() {
+        print_info("No code matches found.");
+        return Ok(());
+    }
+
+    for r in hits {
+        let (line, snippet) = locate_in_memory(&r.memory, query, &terms, &mut cache);
+        // Omit `:line` when there is no literal match (vector-only hit), so an
+        // `$EDITOR +line` / fzf pipeline never jumps to a bogus line 1.
+        let location = match line {
+            Some(l) => loc(&r.memory.path, l),
+            None => r.memory.path.display().to_string(),
+        };
+        if files_with_lines {
+            println!("{}", location);
+            continue;
+        }
+        let score = format!("{:.3}", r.score);
+        if context == 0 {
+            if snippet.is_empty() {
+                println!("{}  {}", location, score.dimmed());
+            } else {
+                println!("{}  {}  {}", location, score.dimmed(), snippet);
+            }
+        } else {
+            println!("{}  {}", location, score.dimmed());
+            if let Some(l) = line {
+                print_context(&mut cache, &r.memory.path, l, context);
+            }
+        }
+    }
+    Ok(())
+}
+
+// --------------------------------------------------------------- code helpers
+
+/// `path:line`, uncolored so it stays a clean first column for pipelines.
+fn loc(path: &Path, line: u32) -> String {
+    format!("{}:{}", path.display(), line)
+}
+
+fn symbol_json(r: &SymbolRecord) -> serde_json::Value {
+    serde_json::json!({
+        "path": r.path.display().to_string(),
+        "line": r.line_start,
+        "end_line": r.line_end,
+        "kind": r.kind,
+        "name": r.name,
+        "language": r.language,
+    })
+}
+
+fn code_language(mem: &Memory) -> Option<String> {
+    match &mem.kind {
+        MemoryKind::Code { language, .. } => Some(language.clone()),
+        _ => None,
+    }
+}
+
+/// Best-effort "is this a test file" tag for a call site, from the path alone.
+fn ref_tag(path: &Path) -> &'static str {
+    let in_test_dir = path.components().any(|c| {
+        let s = c.as_os_str().to_string_lossy().to_ascii_lowercase();
+        matches!(s.as_str(), "test" | "tests" | "__tests__" | "spec")
+    });
+    let test_filename = path
+        .file_name()
+        .map(|f| {
+            let f = f.to_string_lossy().to_ascii_lowercase();
+            f.starts_with("test_")
+                || f.contains("_test.")
+                || f.contains(".test.")
+                || f.contains(".spec.")
+        })
+        .unwrap_or(false);
+    if in_test_dir || test_filename {
+        "test"
+    } else {
+        "call"
+    }
+}
+
+/// Plain terms for body scanning: drop FTS operators, strip surrounding
+/// punctuation/quotes, lowercase, keep tokens of length >= 2.
+fn query_terms(query: &str) -> Vec<String> {
+    query
+        .split_whitespace()
+        .filter(|w| !matches!(*w, "AND" | "OR" | "NOT"))
+        .map(|w| {
+            w.trim_matches(|c: char| !c.is_alphanumeric() && c != '_')
+                .to_ascii_lowercase()
+        })
+        .filter(|w| w.len() >= 2)
+        .collect()
+}
+
+/// Resolve a result to `(line, snippet)`:
+///   1. if the file DEFINES a symbol whose name equals the query, jump to the
+///      declaration line (symbol line numbers come straight from the AST);
+///   2. else scan the body for the earliest query-term byte offset and convert
+///      it to a line via [`byte_offset_to_line`] (the same conversion the
+///      chunk `char_start` offsets use);
+///   3. else `None` — there is NO literal location (e.g. a pure semantic/vector
+///      hit). The caller prints just the path rather than a bogus `:1`.
+fn locate_in_memory(
+    mem: &Memory,
+    query: &str,
+    terms: &[String],
+    cache: &mut FileCache,
+) -> (Option<u32>, String) {
+    if let Some(code) = &mem.metadata.code_info {
+        let q = query.trim().to_ascii_lowercase();
+        if let Some(sym) = code
+            .symbols
+            .iter()
+            .find(|s| s.is_definition && s.name.to_ascii_lowercase() == q)
+        {
+            let text = cache.line(&mem.path, sym.line_start).unwrap_or_default();
+            return (Some(sym.line_start), text.trim().to_string());
+        }
+    }
+    if let Some(body) = cache.body(&mem.path) {
+        if let Some((line, text)) = scan_body(body, query, terms) {
+            return (Some(line), text);
+        }
+    }
+    (None, String::new())
+}
+
+/// Earliest byte offset of the full query or any term in `body`, as a 1-based
+/// line + the trimmed matched line text. ASCII-folded search keeps byte offsets
+/// aligned with `body` (so slicing stays on char boundaries).
+fn scan_body(body: &str, query: &str, terms: &[String]) -> Option<(u32, String)> {
+    let hay = body.to_ascii_lowercase();
+    let full = query.trim().to_ascii_lowercase();
+    let mut needles: Vec<&str> = Vec::with_capacity(terms.len() + 1);
+    if full.len() >= 2 {
+        needles.push(full.as_str());
+    }
+    for t in terms {
+        if t.len() >= 2 {
+            needles.push(t.as_str());
+        }
+    }
+    let mut best: Option<usize> = None;
+    for n in needles {
+        if let Some(off) = hay.find(n) {
+            best = Some(best.map_or(off, |b| b.min(off)));
+        }
+    }
+    let off = best?;
+    Some((byte_offset_to_line(body, off), line_text_at(body, off)))
+}
+
+/// Trimmed text of the line containing byte offset `off`.
+fn line_text_at(body: &str, off: usize) -> String {
+    let off = off.min(body.len());
+    let start = body[..off].rfind('\n').map_or(0, |i| i + 1);
+    let end = body[off..].find('\n').map_or(body.len(), |i| off + i);
+    body[start..end].trim().to_string()
+}
+
+/// grep-style `-C` context block; the matched line is marked with `>`.
+fn print_context(cache: &mut FileCache, path: &Path, matched: u32, context: usize) {
+    let body = match cache.body(path) {
+        Some(b) => b,
+        None => return,
+    };
+    let lines: Vec<&str> = body.lines().collect();
+    let total = lines.len() as u32;
+    if total == 0 {
+        return;
+    }
+    let start = matched.saturating_sub(context as u32).max(1);
+    let end = (matched + context as u32).min(total);
+    for n in start..=end {
+        let text = lines[(n - 1) as usize];
+        if n == matched {
+            println!("{}", format!(" > {:>5}  {}", n, text).bright_white());
+        } else {
+            println!("{}", format!("   {:>5}  {}", n, text).dimmed());
+        }
+    }
+}
+
+async fn maybe_notice_ollama(mode: SearchMode) {
+    let ollama = OllamaClient::new();
+    if !ollama.is_available().await {
+        let detail = match mode {
+            SearchMode::Semantic => {
+                "semantic search is using the offline hash fallback (not meaningful vectors)"
+            }
+            _ => "the semantic leg is degraded to the offline hash fallback; results are keyword-dominant",
+        };
+        eprintln!(
+            "{} Ollama not reachable — {}. Run `ollama serve` for real semantic ranking.",
+            "note:".dimmed(),
+            detail
+        );
+    }
+}
+
+/// Small per-invocation file reader cache so `refs`/`search` don't re-read the
+/// same file for multiple hits. Best-effort: unreadable files cache as `None`.
+#[derive(Default)]
+struct FileCache {
+    files: HashMap<PathBuf, Option<String>>,
+}
+
+impl FileCache {
+    fn body(&mut self, path: &Path) -> Option<&String> {
+        self.files
+            .entry(path.to_path_buf())
+            .or_insert_with(|| std::fs::read_to_string(path).ok())
+            .as_ref()
+    }
+
+    fn line(&mut self, path: &Path, lineno: u32) -> Option<String> {
+        let body = self.body(path)?;
+        let idx = lineno.checked_sub(1)? as usize;
+        body.lines().nth(idx).map(|s| s.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hippo_core::{CodeInfo, CodeSymbol, DocumentFormat};
+
+    fn code_mem(path: &str, defs: &[(&str, u32)]) -> Memory {
+        let mut m = Memory::new(
+            PathBuf::from(path),
+            Source::Local {
+                root_path: PathBuf::from("/x"),
+            },
+            MemoryKind::Code {
+                language: "rust".to_string(),
+                lines: 100,
+            },
+        );
+        m.metadata.code_info = Some(CodeInfo {
+            language: "rust".to_string(),
+            lines_of_code: 100,
+            imports: vec![],
+            exports: vec![],
+            functions: vec![],
+            dependencies: vec![],
+            symbols: defs
+                .iter()
+                .map(|(n, line)| CodeSymbol {
+                    name: (*n).to_string(),
+                    kind: "function".to_string(),
+                    line_start: *line,
+                    line_end: *line,
+                    is_definition: true,
+                    is_exported: true,
+                })
+                .collect(),
+        });
+        m
+    }
+
+    #[test]
+    fn query_terms_filters_operators_and_short_tokens() {
+        assert_eq!(query_terms("parse_config"), vec!["parse_config"]);
+        // FTS boolean operators and 1-char tokens are dropped.
+        assert_eq!(query_terms("NOT rust"), vec!["rust"]);
+        assert_eq!(query_terms("a OR build"), vec!["build"]);
+        // Surrounding quotes/punctuation are stripped.
+        assert_eq!(query_terms("\"render\""), vec!["render"]);
+    }
+
+    #[test]
+    fn scan_body_finds_term_line_and_reports_none_when_absent() {
+        let body = "fn a() {}\nfn target() {}\nfn c() {}\n";
+        let (line, text) = scan_body(body, "target", &["target".to_string()]).unwrap();
+        assert_eq!(line, 2);
+        assert_eq!(text, "fn target() {}");
+        // A token that appears nowhere yields no location.
+        assert!(scan_body(body, "absent", &["absent".to_string()]).is_none());
+    }
+
+    #[test]
+    fn line_text_at_returns_the_containing_line() {
+        let body = "alpha\nbeta\ngamma\n";
+        let off = body.find("beta").unwrap();
+        assert_eq!(line_text_at(body, off), "beta");
+    }
+
+    #[test]
+    fn locate_jumps_to_symbol_definition_line() {
+        // Even with the file absent on disk, a defined-symbol query resolves to
+        // the symbol's declaration line (text is best-effort/empty).
+        let mem = code_mem("/nonexistent/foo.rs", &[("foo", 42)]);
+        let mut cache = FileCache::default();
+        let (line, _text) = locate_in_memory(&mem, "foo", &query_terms("foo"), &mut cache);
+        assert_eq!(line, Some(42));
+    }
+
+    #[test]
+    fn locate_returns_none_when_no_literal_match() {
+        // Non-code memory, unreadable path, query not present anywhere: there is
+        // no literal location, so the caller must NOT print `:1`.
+        let mem = Memory::new(
+            PathBuf::from("/nonexistent/notes.txt"),
+            Source::Local {
+                root_path: PathBuf::from("/x"),
+            },
+            MemoryKind::Document {
+                format: DocumentFormat::PlainText,
+                page_count: None,
+            },
+        );
+        let mut cache = FileCache::default();
+        let (line, text) = locate_in_memory(&mem, "whatever", &query_terms("whatever"), &mut cache);
+        assert_eq!(line, None);
+        assert!(text.is_empty());
+    }
 }

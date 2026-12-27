@@ -680,6 +680,42 @@ impl Hippo {
         self.searcher.semantic_search(query, limit).await
     }
 
+    // === Code-aware search (the `hippo code` CLI + future MCP server) ===
+
+    /// Pure lexical search: FTS5 BM25 only (the keyword arm of hybrid search on
+    /// its own). Now covers full code bodies, not just the 256-char preview.
+    pub async fn lexical_search(&self, query: &str, limit: usize) -> Result<SearchResults> {
+        self.searcher.search_fts5(query, None, limit).await
+    }
+
+    /// Hybrid search with the code-aware reranker signals enabled — the
+    /// `hippo code search` default. Identical to [`hybrid_search`](Self::hybrid_search)
+    /// except an exact symbol-definition match and a same-language match boost
+    /// code results; general callers (GUI/web/`sniff`) must keep using
+    /// `hybrid_search` so those signals stay off their results.
+    pub async fn code_hybrid_search(&self, query: &str, limit: usize) -> Result<SearchResults> {
+        self.searcher.hybrid_search_code_aware(query, limit).await
+    }
+
+    /// Definition sites for an exact symbol name, optionally restricted to a
+    /// language (indexed lookup over the tree-sitter symbol store from PR-1).
+    pub async fn find_definitions(
+        &self,
+        name: &str,
+        language: Option<&str>,
+    ) -> Result<Vec<SymbolRecord>> {
+        self.storage.find_definitions(name, language).await
+    }
+
+    /// Call sites for an exact symbol name, optionally restricted to a language.
+    pub async fn find_calls(
+        &self,
+        name: &str,
+        language: Option<&str>,
+    ) -> Result<Vec<SymbolRecord>> {
+        self.storage.find_calls(name, language).await
+    }
+
     /// Get Qdrant statistics
     pub async fn qdrant_stats(&self) -> Result<qdrant::QdrantStats> {
         self.storage.qdrant_stats().await

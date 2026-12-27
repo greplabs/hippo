@@ -265,6 +265,15 @@ impl Storage {
         // Migration: Add text_preview column for FTS content search
         let _ = conn.execute("ALTER TABLE memories ADD COLUMN text_preview TEXT", []);
 
+        // Migration: Add code_body column — the FULL text of code files (symbol
+        // names + the whole body), indexed by FTS5 so keyword/hybrid search can
+        // match inside function bodies, not just the 256-char text_preview. NULL
+        // for non-code memories and for code rows indexed before this column
+        // existed (a reindex backfills them). Must be added BEFORE the FTS5 table
+        // is (re)created below, since `memories_fts` is an external-content table
+        // that reads this column from `memories` by name.
+        let _ = conn.execute("ALTER TABLE memories ADD COLUMN code_body TEXT", []);
+
         // Create indexes for faster queries (5-50x improvement for filtered queries)
         // Core indexes
         let _ = conn.execute(
@@ -318,10 +327,13 @@ impl Storage {
             [],
         );
 
-        // Check if FTS table needs rebuild (to add text_preview column)
+        // Check if FTS table needs rebuild (to add the text_preview and, later,
+        // the code_body column). An existing table with fewer than 6 columns
+        // predates code_body and is dropped + rebuilt below (the FTS index is
+        // derived data — rebuilding it never touches rows in `memories`).
         let needs_fts_rebuild: bool = conn
             .prepare("SELECT * FROM memories_fts LIMIT 0")
-            .map(|stmt| stmt.column_count() < 5)
+            .map(|stmt| stmt.column_count() < 6)
             .unwrap_or(true);
 
         if needs_fts_rebuild {
@@ -331,45 +343,49 @@ impl Storage {
             let _ = conn.execute("DROP TABLE IF EXISTS memories_fts", []);
         }
 
-        // FTS5 with text_preview, porter stemmer, and columnsize for bm25
+        // FTS5 with text_preview + code_body, porter stemmer, columnsize for bm25
         let _ = conn.execute(
             r#"CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
-                id, title, filename, tags_text, text_preview,
+                id, title, filename, tags_text, text_preview, code_body,
                 content='memories', content_rowid='rowid',
                 tokenize='porter unicode61', columnsize=1
             )"#,
             [],
         );
 
-        // Triggers updated to include text_preview
+        // Triggers mirror every FTS column (now including code_body). For an
+        // external-content FTS5 table the 'delete' command must be given the
+        // SAME column values that were indexed, so insert/delete/update stay
+        // symmetric — otherwise the index would corrupt.
         let _ = conn.execute(
             r#"CREATE TRIGGER IF NOT EXISTS memories_fts_insert AFTER INSERT ON memories BEGIN
-                INSERT INTO memories_fts(rowid, id, title, filename, tags_text, text_preview)
-                VALUES (NEW.rowid, NEW.id, NEW.title, NEW.filename, NEW.tags_text, NEW.text_preview);
+                INSERT INTO memories_fts(rowid, id, title, filename, tags_text, text_preview, code_body)
+                VALUES (NEW.rowid, NEW.id, NEW.title, NEW.filename, NEW.tags_text, NEW.text_preview, NEW.code_body);
             END"#,
             [],
         );
         let _ = conn.execute(
             r#"CREATE TRIGGER IF NOT EXISTS memories_fts_delete AFTER DELETE ON memories BEGIN
-                INSERT INTO memories_fts(memories_fts, rowid, id, title, filename, tags_text, text_preview)
-                VALUES ('delete', OLD.rowid, OLD.id, OLD.title, OLD.filename, OLD.tags_text, OLD.text_preview);
+                INSERT INTO memories_fts(memories_fts, rowid, id, title, filename, tags_text, text_preview, code_body)
+                VALUES ('delete', OLD.rowid, OLD.id, OLD.title, OLD.filename, OLD.tags_text, OLD.text_preview, OLD.code_body);
             END"#,
             [],
         );
         let _ = conn.execute(
             r#"CREATE TRIGGER IF NOT EXISTS memories_fts_update AFTER UPDATE ON memories BEGIN
-                INSERT INTO memories_fts(memories_fts, rowid, id, title, filename, tags_text, text_preview)
-                VALUES ('delete', OLD.rowid, OLD.id, OLD.title, OLD.filename, OLD.tags_text, OLD.text_preview);
-                INSERT INTO memories_fts(rowid, id, title, filename, tags_text, text_preview)
-                VALUES (NEW.rowid, NEW.id, NEW.title, NEW.filename, NEW.tags_text, NEW.text_preview);
+                INSERT INTO memories_fts(memories_fts, rowid, id, title, filename, tags_text, text_preview, code_body)
+                VALUES ('delete', OLD.rowid, OLD.id, OLD.title, OLD.filename, OLD.tags_text, OLD.text_preview, OLD.code_body);
+                INSERT INTO memories_fts(rowid, id, title, filename, tags_text, text_preview, code_body)
+                VALUES (NEW.rowid, NEW.id, NEW.title, NEW.filename, NEW.tags_text, NEW.text_preview, NEW.code_body);
             END"#,
             [],
         );
 
-        // Populate FTS index from existing data
+        // Populate FTS index from existing data (code_body is NULL for rows
+        // indexed before this column existed; a reindex backfills it).
         let _ = conn.execute(
-            r#"INSERT OR IGNORE INTO memories_fts(rowid, id, title, filename, tags_text, text_preview)
-               SELECT rowid, id, title, filename, tags_text, text_preview FROM memories
+            r#"INSERT OR IGNORE INTO memories_fts(rowid, id, title, filename, tags_text, text_preview, code_body)
+               SELECT rowid, id, title, filename, tags_text, text_preview, code_body FROM memories
                WHERE title IS NOT NULL OR filename IS NOT NULL"#,
             [],
         );
@@ -509,11 +525,62 @@ impl Storage {
         }
     }
 
+    /// Maximum bytes of a code body indexed into the FTS `code_body` column.
+    /// Guards against a pathological generated/minified file blowing up the
+    /// index; code files are overwhelmingly far smaller than this.
+    const MAX_CODE_BODY_BYTES: usize = 1024 * 1024;
+
+    /// Build the FTS `code_body` value for a memory: the file's defined symbol
+    /// names followed by the full source text, so FTS5 can match a token that
+    /// appears only deep inside a function body (past the 256-char text_preview).
+    ///
+    /// The body is taken from `metadata.full_text` — the text ALREADY read once
+    /// during extraction (see `MemoryMetadata::full_text`) — so this does NO
+    /// disk I/O and can run outside the storage lock. `None` is returned for
+    /// non-code memories and for memories carrying no in-memory body (e.g. a
+    /// tag/favorite re-upsert, where the memory was round-tripped through the DB
+    /// and `full_text` is absent). A `None` here means "do not touch the stored
+    /// `code_body`" — the upsert COALESCEs it to the existing value rather than
+    /// wiping the previously-indexed body.
+    fn build_code_body(memory: &Memory) -> Option<String> {
+        if !matches!(memory.kind, MemoryKind::Code { .. }) {
+            return None;
+        }
+        let mut body = memory.metadata.full_text.clone()?;
+        if body.len() > Self::MAX_CODE_BODY_BYTES {
+            // Truncate on a char boundary at/below the cap.
+            let mut cut = Self::MAX_CODE_BODY_BYTES;
+            while cut > 0 && !body.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            body.truncate(cut);
+        }
+
+        // Prepend the defined symbol names: cheap, and it concentrates the
+        // tokens that matter most for code search (names recur in call sites,
+        // but the definition names are the authoritative handles).
+        if let Some(code) = &memory.metadata.code_info {
+            let names: Vec<&str> = code
+                .symbols
+                .iter()
+                .filter(|s| s.is_definition)
+                .map(|s| s.name.as_str())
+                .collect();
+            if !names.is_empty() {
+                return Some(format!("{}\n{}", names.join(" "), body));
+            }
+        }
+        Some(body)
+    }
+
     // === Memory Operations ===
 
     pub async fn upsert_memory(&self, memory: &Memory) -> Result<()> {
+        // Compute code_body BEFORE taking the storage lock — it is pure in-memory
+        // work now, but keeping it out of the critical section is deliberate.
+        let code_body = Self::build_code_body(memory);
         let db = self.get_db()?;
-        Self::upsert_memory_in(&db, memory)
+        Self::upsert_memory_in(&db, memory, code_body.as_deref())
     }
 
     /// Insert-or-replace a batch of memories inside a SINGLE transaction.
@@ -528,10 +595,14 @@ impl Storage {
         if memories.is_empty() {
             return Ok(());
         }
+        // Build every code_body up front, OUTSIDE the lock, so no per-row work
+        // (and never a disk read) happens inside the transaction's critical
+        // section while other callers wait on the storage mutex.
+        let bodies: Vec<Option<String>> = memories.iter().map(Self::build_code_body).collect();
         let mut db = self.get_db()?;
         let tx = db.transaction()?;
-        for memory in memories {
-            Self::upsert_memory_in(&tx, memory)?;
+        for (memory, code_body) in memories.iter().zip(&bodies) {
+            Self::upsert_memory_in(&tx, memory, code_body.as_deref())?;
         }
         tx.commit()?;
         Ok(())
@@ -540,7 +611,11 @@ impl Storage {
     /// Shared insert-or-replace body, parameterised over the connection so it
     /// can run standalone (`upsert_memory`) or inside a transaction
     /// (`upsert_memories_batch`). `Transaction` derefs to `Connection`.
-    fn upsert_memory_in(db: &Connection, memory: &Memory) -> Result<()> {
+    ///
+    /// `code_body` is precomputed by the caller (outside the storage lock). When
+    /// `None`, the stored `code_body` is PRESERVED rather than overwritten, so a
+    /// metadata-only re-upsert never wipes the previously-indexed body.
+    fn upsert_memory_in(db: &Connection, memory: &Memory, code_body: Option<&str>) -> Result<()> {
         // Extract searchable fields
         let title = memory.metadata.title.clone().unwrap_or_default();
         let filename = memory
@@ -562,12 +637,46 @@ impl Storage {
             .join(" ");
         let text_preview = memory.metadata.text_preview.clone();
 
+        // UPSERT via ON CONFLICT(id) DO UPDATE — NOT `INSERT OR REPLACE`.
+        //
+        // `memories.id` is a TEXT primary key, so the implicit `rowid` is NOT an
+        // alias for it. `INSERT OR REPLACE` on a conflict DELETEs the old row
+        // (freeing its rowid) and INSERTs a new one with a FRESH rowid. Indexing
+        // upserts each file several times (initial write, symbol/chunk passes,
+        // auto-tag), so every file's rowid churned. `memories_fts` is an
+        // external-content FTS5 table keyed by that rowid: the churn stranded
+        // phantom index entries pointing at deleted content rows, and `snippet()`
+        // / `bm25()` then failed with "missing row N from content table" — which
+        // the snippet search silently dropped, emptying `code search`/hybrid
+        // results. Updating in place keeps the rowid stable, so the AFTER UPDATE
+        // trigger re-syncs the FTS row correctly.
         db.execute(
-            r#"INSERT OR REPLACE INTO memories
+            r#"INSERT INTO memories
                (id, path, source_json, kind_json, metadata_json, tags_json,
                 embedding_id, connections_json, is_favorite, created_at, modified_at, indexed_at,
-                title, filename, extension, kind_name, tags_text, text_preview)
-               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)"#,
+                title, filename, extension, kind_name, tags_text, text_preview, code_body)
+               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+               ON CONFLICT(id) DO UPDATE SET
+                   path = excluded.path,
+                   source_json = excluded.source_json,
+                   kind_json = excluded.kind_json,
+                   metadata_json = excluded.metadata_json,
+                   tags_json = excluded.tags_json,
+                   embedding_id = excluded.embedding_id,
+                   connections_json = excluded.connections_json,
+                   is_favorite = excluded.is_favorite,
+                   created_at = excluded.created_at,
+                   modified_at = excluded.modified_at,
+                   indexed_at = excluded.indexed_at,
+                   title = excluded.title,
+                   filename = excluded.filename,
+                   extension = excluded.extension,
+                   kind_name = excluded.kind_name,
+                   tags_text = excluded.tags_text,
+                   text_preview = excluded.text_preview,
+                   -- Preserve the already-indexed body when this upsert carries
+                   -- none (metadata-only re-upsert: tag/favorite toggle, import).
+                   code_body = COALESCE(excluded.code_body, memories.code_body)"#,
             params![
                 memory.id.to_string(),
                 memory.path.to_string_lossy(),
@@ -587,6 +696,7 @@ impl Storage {
                 kind_name,
                 tags_text,
                 text_preview,
+                code_body,
             ],
         )?;
 
@@ -1913,11 +2023,11 @@ impl Storage {
     ) -> Result<Vec<Fts5SearchResult>> {
         let db = self.get_db()?;
 
-        // BM25 weights: id=0, title=10, filename=8, tags=7, text_preview=5
+        // BM25 weights: id=0, title=10, filename=8, tags=7, text_preview=5, code_body=4
         let sql = if kind.is_some() {
             r#"SELECT m.id, m.path, m.source_json, m.kind_json, m.metadata_json, m.tags_json,
                       m.embedding_id, m.connections_json, m.is_favorite, m.created_at, m.modified_at, m.indexed_at,
-                      bm25(memories_fts, 0.0, 10.0, 8.0, 7.0, 5.0) as rank,
+                      bm25(memories_fts, 0.0, 10.0, 8.0, 7.0, 5.0, 4.0) as rank,
                       snippet(memories_fts, 1, '<mark>', '</mark>', '...', 30) as title_snip,
                       snippet(memories_fts, 2, '<mark>', '</mark>', '...', 30) as filename_snip,
                       snippet(memories_fts, 3, '<mark>', '</mark>', '...', 30) as tags_snip,
@@ -1930,7 +2040,7 @@ impl Storage {
         } else {
             r#"SELECT m.id, m.path, m.source_json, m.kind_json, m.metadata_json, m.tags_json,
                       m.embedding_id, m.connections_json, m.is_favorite, m.created_at, m.modified_at, m.indexed_at,
-                      bm25(memories_fts, 0.0, 10.0, 8.0, 7.0, 5.0) as rank,
+                      bm25(memories_fts, 0.0, 10.0, 8.0, 7.0, 5.0, 4.0) as rank,
                       snippet(memories_fts, 1, '<mark>', '</mark>', '...', 30) as title_snip,
                       snippet(memories_fts, 2, '<mark>', '</mark>', '...', 30) as filename_snip,
                       snippet(memories_fts, 3, '<mark>', '</mark>', '...', 30) as tags_snip,
@@ -2029,8 +2139,8 @@ impl Storage {
         // Repopulate from memories table
         let count: usize = db
             .execute(
-                r#"INSERT INTO memories_fts(rowid, id, title, filename, tags_text, text_preview)
-               SELECT rowid, id, title, filename, tags_text, text_preview FROM memories
+                r#"INSERT INTO memories_fts(rowid, id, title, filename, tags_text, text_preview, code_body)
+               SELECT rowid, id, title, filename, tags_text, text_preview, code_body FROM memories
                WHERE title IS NOT NULL OR filename IS NOT NULL"#,
                 [],
             )
@@ -2980,5 +3090,99 @@ mod tests {
         assert_eq!(Storage::get_kind_name(&MemoryKind::Database), "database");
         assert_eq!(Storage::get_kind_name(&MemoryKind::Folder), "folder");
         assert_eq!(Storage::get_kind_name(&MemoryKind::Unknown), "unknown");
+    }
+
+    /// Opening a PRE-code_body database (a 5-column FTS table) must migrate it
+    /// in place: add the code_body column, rebuild the FTS index to 6 columns,
+    /// and repopulate it — WITHOUT dropping any rows in `memories`.
+    #[test]
+    fn fts_migration_from_5_to_6_columns_preserves_user_data() {
+        let conn = Connection::open_in_memory().expect("in-memory db");
+
+        // Seed the pre-code_body schema: the full old `memories` table (core
+        // columns + the earlier searchable migrations, but NO code_body) and a
+        // 5-column external-content FTS table, with one row in both.
+        conn.execute_batch(
+            r#"
+            CREATE TABLE memories (
+                id TEXT PRIMARY KEY,
+                path TEXT NOT NULL,
+                source_json TEXT NOT NULL,
+                kind_json TEXT NOT NULL,
+                metadata_json TEXT NOT NULL,
+                tags_json TEXT NOT NULL,
+                embedding_id TEXT,
+                connections_json TEXT NOT NULL,
+                is_favorite INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                modified_at TEXT NOT NULL,
+                indexed_at TEXT NOT NULL,
+                title TEXT,
+                filename TEXT,
+                extension TEXT,
+                kind_name TEXT,
+                tags_text TEXT,
+                text_preview TEXT
+            );
+            CREATE VIRTUAL TABLE memories_fts USING fts5(
+                id, title, filename, tags_text, text_preview,
+                content='memories', content_rowid='rowid',
+                tokenize='porter unicode61', columnsize=1
+            );
+            INSERT INTO memories
+                (id, path, source_json, kind_json, metadata_json, tags_json,
+                 connections_json, created_at, modified_at, indexed_at,
+                 title, filename, tags_text, text_preview)
+            VALUES ('m1', '/docs/report.txt', '{}', '{}', '{}', '[]', '[]',
+                    '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z',
+                    'Quarterly Report', 'report.txt', 'finance', 'revenue up');
+            INSERT INTO memories_fts(rowid, id, title, filename, tags_text, text_preview)
+            SELECT rowid, id, title, filename, tags_text, text_preview FROM memories;
+            "#,
+        )
+        .expect("seed old schema");
+
+        let old_cols = conn
+            .prepare("SELECT * FROM memories_fts LIMIT 0")
+            .unwrap()
+            .column_count();
+        assert_eq!(old_cols, 5, "precondition: old FTS has 5 columns");
+
+        // Run the current initialization against the old DB.
+        Storage::init_schema(&conn).expect("init_schema migrates in place");
+
+        // FTS now has the 6th (code_body) column...
+        let new_cols = conn
+            .prepare("SELECT * FROM memories_fts LIMIT 0")
+            .unwrap()
+            .column_count();
+        assert_eq!(new_cols, 6, "FTS rebuilt with the code_body column");
+
+        // ...the user's row survived (nothing dropped)...
+        let remaining: i64 = conn
+            .query_row("SELECT COUNT(*) FROM memories", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining, 1, "user data preserved across migration");
+
+        // ...and the FTS index was repopulated, so keyword search still works.
+        let hit: i64 = conn
+            .query_row(
+                r#"SELECT COUNT(*) FROM memories_fts WHERE memories_fts MATCH '"revenue"*'"#,
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(hit, 1, "FTS repopulated and matches the preserved row");
+
+        // A second init on the already-6-column DB is a no-op (no rebuild/loss).
+        Storage::init_schema(&conn).expect("second init is idempotent");
+        let hit2: i64 = conn
+            .query_row(
+                r#"SELECT COUNT(*) FROM memories_fts WHERE memories_fts MATCH '"report"*'"#,
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(hit2, 1, "still searchable after reopen");
     }
 }
