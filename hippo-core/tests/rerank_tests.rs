@@ -6,7 +6,9 @@
 use std::path::PathBuf;
 
 use chrono::{Duration, Utc};
-use hippo_core::models::{Highlight, Memory, MemoryId, MemoryKind, MemorySearchResult, Source};
+use hippo_core::models::{
+    CodeInfo, CodeSymbol, Highlight, Memory, MemoryId, MemoryKind, MemorySearchResult, Source,
+};
 use hippo_core::search::{rerank_stage, HeuristicReranker, Reranker};
 
 // ------------------------------------------------------------------ helpers
@@ -28,6 +30,62 @@ fn mem(name: &str) -> Memory {
 fn candidate(filename: &str, fused_score: f32, title: Option<&str>) -> MemorySearchResult {
     let mut m = mem(filename);
     m.metadata.title = title.map(|t| t.to_string());
+    MemorySearchResult {
+        memory: m,
+        score: fused_score,
+        highlights: vec![Highlight {
+            field: "semantic".into(),
+            snippet: "x".into(),
+        }],
+    }
+}
+
+/// Build a CODE candidate for `language`, defining `defs` and calling `calls`.
+fn code_candidate(
+    filename: &str,
+    fused_score: f32,
+    language: &str,
+    defs: &[&str],
+    calls: &[&str],
+) -> MemorySearchResult {
+    let mut m = Memory::new(
+        PathBuf::from(format!("/src/{filename}")),
+        Source::Local {
+            root_path: PathBuf::from("/src"),
+        },
+        MemoryKind::Code {
+            language: language.to_string(),
+            lines: 10,
+        },
+    );
+    let mut symbols: Vec<CodeSymbol> = defs
+        .iter()
+        .map(|n| CodeSymbol {
+            name: (*n).to_string(),
+            kind: "function".into(),
+            line_start: 1,
+            line_end: 2,
+            is_definition: true,
+            is_exported: true,
+        })
+        .collect();
+    symbols.extend(calls.iter().map(|n| CodeSymbol {
+        name: (*n).to_string(),
+        kind: "call".into(),
+        line_start: 5,
+        line_end: 5,
+        is_definition: false,
+        is_exported: false,
+    }));
+    m.metadata.code_info = Some(CodeInfo {
+        language: language.to_string(),
+        lines_of_code: 10,
+        imports: vec![],
+        exports: defs.iter().map(|n| (*n).to_string()).collect(),
+        functions: vec![],
+        dependencies: vec![],
+        symbols,
+    });
     MemorySearchResult {
         memory: m,
         score: fused_score,
@@ -173,6 +231,48 @@ fn respects_candidate_cutoff() {
     assert_eq!(out_ids[3], c3id, "exact match in tail is NOT promoted");
     // Head still contains exactly the first two candidates (some order).
     assert!(out_ids[..2].contains(&c0id) && out_ids[..2].contains(&c1id));
+}
+
+/// Code signal: the file that DEFINES the queried symbol must outrank a file
+/// that merely calls it, even when the caller has the higher fused (RRF) score.
+#[test]
+fn exact_symbol_definition_beats_caller() {
+    let reranker = HeuristicReranker::new();
+
+    // `caller` ranked higher in fusion but only CALLS parse_config.
+    let caller = code_candidate("app.rs", 0.95, "rust", &["run"], &["parse_config"]);
+    let caller_id = caller.memory.id;
+    // `definer` ranked lower but DEFINES parse_config.
+    let definer = code_candidate("config.rs", 0.40, "rust", &["parse_config"], &[]);
+    let definer_id = definer.memory.id;
+
+    let out = reranker.rerank("parse_config", vec![caller, definer]);
+
+    assert_eq!(
+        out[0].memory.id, definer_id,
+        "the file defining the symbol should rank first"
+    );
+    assert_eq!(out[1].memory.id, caller_id);
+}
+
+/// Code signal: when a query names a language, the same-language file wins the
+/// tie against an otherwise-identical file in another language.
+#[test]
+fn same_language_breaks_tie() {
+    let reranker = HeuristicReranker::new();
+
+    // Identical fused score, identical (no) symbol/lexical match; only language
+    // differs. Query term "rust" should favor the Rust file.
+    let rs = code_candidate("a.rs", 0.5, "rust", &["helper"], &[]);
+    let rs_id = rs.memory.id;
+    let py = code_candidate("a.py", 0.5, "python", &["helper"], &[]);
+    let py_id = py.memory.id;
+
+    // Non-matching language first so a win requires a real reorder.
+    let out = reranker.rerank("rust config", vec![py, rs]);
+
+    assert_eq!(out[0].memory.id, rs_id, "rust query should prefer .rs");
+    assert_eq!(out[1].memory.id, py_id);
 }
 
 /// The trait is object-safe and dispatches dynamically through `&dyn Reranker`.

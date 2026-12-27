@@ -28,7 +28,7 @@
 //!   this file) for a future cross-encoder model. It is NOT wired to a model and
 //!   adds NO dependency to the default build.
 
-use crate::models::MemorySearchResult;
+use crate::models::{lang_matches, MemoryKind, MemorySearchResult};
 use chrono::Utc;
 use std::cmp::Ordering;
 
@@ -62,6 +62,8 @@ pub trait Reranker: Send + Sync {
 ///       + phrase     if full query is a substring hit   // contiguous match (implied by exact)
 ///       + coverage * (matched_terms / total_terms)      // partial / scattered-term match
 ///       + tag        if a tag equals a query term/query  // curated label match
+///       + symbol_exact  if a code file DEFINES a symbol == query/term  // code: the declaration
+///       + same_language if a code file's language is a query term      // code: "rust async ..."
 ///       + favorite   if the file is starred              // user-intent tie-break
 ///       + recency    if modified within 7d / 30d         // freshness tie-break
 /// ```
@@ -73,6 +75,12 @@ pub trait Reranker: Send + Sync {
 ///   the whole point of a precision rerank.
 /// * `coverage = 1.0` rewards matching more query terms, but a *contiguous*
 ///   phrase match (exact + phrase) always beats the same terms scattered.
+/// * `symbol_exact = 2.5` is nearly as strong as a filename `exact`: for a code
+///   query, the file that *defines* the named symbol is almost always the right
+///   top hit, even if it ranked lower in fusion than a file that merely calls it.
+/// * `same_language = 0.5` is a mild nudge (tag-sized): a query that names a
+///   language ("rust parser", "python asyncio") should prefer that language's
+///   files, but never override a strong lexical/symbol match in another.
 /// * `favorite` / `recency` are deliberately small: they only decide ties
 ///   between otherwise-equivalent candidates.
 #[derive(Debug, Clone, Copy)]
@@ -82,6 +90,12 @@ pub struct RerankWeights {
     pub phrase: f32,
     pub coverage: f32,
     pub tag: f32,
+    /// Code: the candidate is a code file that *defines* a symbol whose name
+    /// equals the whole query or one of its terms (tree-sitter inventory).
+    pub symbol_exact: f32,
+    /// Code: the candidate is a code file whose language is one of the query
+    /// terms (e.g. `rust`/`rs`, `py`, `js`, `ts`), compared on canonical keys.
+    pub same_language: f32,
     pub favorite: f32,
     pub recent_week: f32,
     pub recent_month: f32,
@@ -95,6 +109,8 @@ impl Default for RerankWeights {
             phrase: 1.5,
             coverage: 1.0,
             tag: 0.8,
+            symbol_exact: 2.5,
+            same_language: 0.5,
             favorite: 0.3,
             recent_week: 0.2,
             recent_month: 0.1,
@@ -215,6 +231,32 @@ impl HeuristicReranker {
             .any(|tag| tag == query_lower || terms.iter().any(|t| tag == t));
         if tag_match {
             score += w.tag;
+        }
+
+        // Code-aware signals. Only meaningful for code memories; everything they
+        // read (kind language + the tree-sitter symbol inventory) is already on
+        // the candidate, so this stays within the existing heuristic — no new
+        // trait, no retrieval, no model.
+        if let MemoryKind::Code { language, .. } = &c.memory.kind {
+            // Same-language: the query names this file's language.
+            if terms.iter().any(|t| lang_matches(language, t)) {
+                score += w.same_language;
+            }
+            // Exact symbol-name match: this file DEFINES a symbol equal to the
+            // whole query or one of its terms. The definition of `parse_config`
+            // should beat a file that merely mentions or calls it.
+            if let Some(code) = &c.memory.metadata.code_info {
+                let defines_match = code.symbols.iter().any(|s| {
+                    if !s.is_definition {
+                        return false;
+                    }
+                    let name = s.name.to_lowercase();
+                    name == query_lower || terms.iter().any(|t| name == *t)
+                });
+                if defines_match {
+                    score += w.symbol_exact;
+                }
+            }
         }
 
         score
